@@ -201,6 +201,9 @@ pub struct PlanOpts {
     /// After installing a new major, remove the older majors of the same app (HDPIM's own
     /// uninstall, user preferences kept).
     pub remove_previous: bool,
+    /// The language asked for (`install --lang`); None = the desktop's language (`crate::lang::choose`).
+    /// An update sets it to the language Adobe's record says the app was installed in.
+    pub language: Option<String>,
     /// Exactly these modules (an update of a recorded install: the modules Adobe's record lists,
     /// as Creative Cloud updates what is installed and nothing more). Overrides the rest.
     pub only_modules: Option<Vec<String>>,

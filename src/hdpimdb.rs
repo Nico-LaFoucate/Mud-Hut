@@ -43,6 +43,11 @@ impl Product {
     pub fn base(&self) -> Option<&str> {
         self.m("BaseVersion")
     }
+    /// The language the product was installed in ("de_DE"). Shared components record every
+    /// language they carry as a comma list; only a single locale counts as a choice.
+    pub fn install_lang(&self) -> Option<&str> {
+        self.m("InstallLang").filter(|l| !l.contains(','))
+    }
     pub fn build(&self) -> Option<&str> {
         self.m("BuildVersion")
     }

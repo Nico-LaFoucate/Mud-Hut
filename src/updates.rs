@@ -105,14 +105,15 @@ fn changed_bytes(target: &crate::feed::DownloadPlan, installed: &std::collection
 /// a copy without a record gets the default set (everything but the speech packs).
 pub fn update_plan_opts(a: &InstalledApp) -> crate::feed::PlanOpts {
     match a.managed_by {
-        Managed::AdoptNeeded => crate::feed::PlanOpts::default(),
-        _ => crate::feed::PlanOpts { only_modules: Some(a.modules.clone()), ..Default::default() },
+        Managed::AdoptNeeded => crate::feed::PlanOpts { language: a.language.clone(), ..Default::default() },
+        _ => crate::feed::PlanOpts { only_modules: Some(a.modules.clone()), language: a.language.clone(), ..Default::default() },
     }
 }
 
 fn plan_for(ledger: &crate::ledger::Ledger, c: &Candidate, app_id: &str, opts: &crate::feed::PlanOpts, offline: bool) -> Option<crate::feed::DownloadPlan> {
     let (m, _) = feedcache::manifest(ledger, &c.build_guid, offline)?;
-    Some(crate::feed::plan_with(&c.to_build(app_id), &m, "en_US", opts))
+    // The language the app was installed in (Adobe's record), as Creative Cloud keeps it on update.
+    Some(crate::feed::plan_with(&c.to_build(app_id), &m, opts.language.as_deref().unwrap_or("en_US"), opts))
 }
 
 /// Bytes of every dependency the build names (an update stages them all, unchanged ones too:
@@ -432,7 +433,7 @@ mod tests {
             install_dir: "/x".into(), exe: None, year: Some(2024), version: Some(codex.into()), exact: false,
             codex: Some(codex.into()), base: None, build_guid: None, managed_by: Managed::AdoptNeeded, consistent: true,
             sources: crate::inventory::Sources { exe_version: exe.map(str::to_string), amt_codex: Some(codex.into()), ..Default::default() },
-            packages: Default::default(), modules: vec![], notes: vec![],
+            packages: Default::default(), modules: vec![], language: None, notes: vec![],
         }
     }
 

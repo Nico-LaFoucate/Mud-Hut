@@ -28,6 +28,7 @@ mod install;
 mod inventory;
 mod ledger;
 mod iso;
+mod lang;
 mod net;
 mod offline;
 mod pe;
@@ -259,6 +260,12 @@ struct InstallArgs {
     #[arg(long)]
     speech_packs: bool,
 
+    /// `--method download`/`offline`: the language to install the app in (e.g. `de_DE`). Default:
+    /// the desktop's language when Adobe offers the app in it (the closest region otherwise),
+    /// else en_US, as Creative Cloud does on Windows.
+    #[arg(long, value_name = "LOCALE")]
+    lang: Option<String>,
+
     /// Install Adobe's newest build (of --version, if given) even if Neutron has not tested it yet:
     /// the user's informed choice. Without it the newest TESTED build is installed; a blocked build
     /// never is.
@@ -305,6 +312,7 @@ fn main() -> ExitCode {
                     speech_packs: a.speech_packs,
                     allow_unverified: a.allow_unverified,
                     remove_previous: a.remove_previous,
+                    language: a.lang.clone(),
                     ..Default::default()
                 };
                 download::install(&em, a.app.as_deref(), a.source.as_deref(), &a.prefix, a.dry_run,
@@ -316,7 +324,7 @@ fn main() -> ExitCode {
             // offline: packages are encrypted -> the same HDPIM engine as download,
             // but resolved fully locally from the staged package (no network).
             Method::Offline => {
-                offline::install(&em, a.app.as_deref(), a.source.as_deref(), &a.prefix, a.dry_run)
+                offline::install(&em, a.app.as_deref(), a.source.as_deref(), &a.prefix, a.dry_run, a.lang.as_deref())
             }
         }),
         Cmd::Ledger => ledger::cmd_ledger(&em),

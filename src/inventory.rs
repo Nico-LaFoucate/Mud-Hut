@@ -74,6 +74,9 @@ pub struct InstalledApp {
     /// Installed package name -> version, from the record.
     pub packages: BTreeMap<String, String>,
     pub modules: Vec<String>,
+    /// The language Adobe's record says the app was installed in ("de_DE"); None without a
+    /// record. An update keeps it.
+    pub language: Option<String>,
     pub notes: Vec<String>,
 }
 
@@ -300,6 +303,7 @@ pub fn inventory(prefix_as_passed: &str) -> Result<Inventory> {
                 },
                 packages: rec.map(|r| r.packages.clone()).unwrap_or_default(),
                 modules: rec.map(|r| r.modules()).unwrap_or_default(),
+                language: rec.and_then(|r| r.install_lang()).map(str::to_string),
                 notes,
             });
         }

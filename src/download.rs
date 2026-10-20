@@ -53,7 +53,10 @@ pub fn install(
     let ledger = Ledger::load(em)?;
     let build = crate::feed::resolve_build_version(em, &ledger, app_id, opts.major, opts.allow_unverified)?;
     let (manifest, raw_manifest) = crate::feed::fetch_manifest(em, &ledger, &build)?;
-    let mut plan = crate::feed::plan_with(&build, &manifest, "en_US", opts);
+    let (lang, why) = crate::lang::choose(opts.language.as_deref(), crate::lang::desktop_language().as_deref(),
+                                          &crate::lang::available(&manifest))?;
+    em.note(&format!("install language: {why}"));
+    let mut plan = crate::feed::plan_with(&build, &manifest, &lang, opts);
     let dep_builds = crate::feed::resolve_dependencies(em, &ledger, &plan.dependencies, minimal)?;
 
     // The DriverInfo's dependency list must match what's actually staged: keep only
@@ -232,7 +235,7 @@ fn stage(
     // Each dependency component.
     for db in dep_builds {
         let (manifest, raw) = crate::feed::fetch_manifest(em, ledger, db)?;
-        let dplan = crate::feed::plan(db, &manifest, "en_US");
+        let dplan = crate::feed::plan(db, &manifest, &plan.language);
         if from_source && products.join(&db.sap).join("Application.json").is_file() && missing_payloads(&dplan, products).is_empty() {
             roots.insert(db.sap.clone(), products.to_path_buf());
             continue;

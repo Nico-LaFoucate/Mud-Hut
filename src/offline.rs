@@ -76,6 +76,7 @@ pub fn install(
     source: Option<&Path>,
     prefix: &Path,
     dry_run: bool,
+    lang: Option<&str>,
 ) -> Result<()> {
     let app_id = app.context(
         "`--method offline` installs one app at a time — pass an app id (e.g. photoshop)",
@@ -109,9 +110,14 @@ pub fn install(
         30,
         &format!("local manifest · {} {} ({})", build.sap, build.product_version, build.platform),
     );
-    let mut plan = crate::feed::plan(&build, &manifest, "en_US");
+    // The language is chosen among what the PACKAGE staged, not what Adobe offers: an offline
+    // package holds the languages it was made with.
+    let (lang, why) = crate::lang::choose(lang, crate::lang::desktop_language().as_deref(),
+                                          &crate::lang::available(&manifest))?;
+    em.note(&format!("install language: {why}"));
+    let mut plan = crate::feed::plan(&build, &manifest, &lang);
     if plan.packages.is_empty() {
-        bail!("the staged {} manifest lists no en_US packages", cat.name);
+        bail!("the staged {} manifest lists no {lang} packages", cat.name);
     }
 
     // The DriverInfo dependency list must match what is ACTUALLY staged. A
@@ -135,7 +141,7 @@ pub fn install(
         }
         let (dm, db) = read_manifest(&products, &dep.sap, &dep.sap.to_lowercase())
             .with_context(|| format!("reading staged dependency {}", dep.sap))?;
-        let missing = missing_packages(&crate::feed::plan(&db, &dm, "en_US"), &products);
+        let missing = missing_packages(&crate::feed::plan(&db, &dm, &plan.language), &products);
         if missing.is_empty() {
             kept.push(dep);
         } else {

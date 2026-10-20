@@ -263,7 +263,7 @@ fn plan_deps(ledger: &crate::ledger::Ledger, plan: &mut DownloadPlan) -> Result<
         }
         let Some(c) = picked else { continue };
         let (m, raw) = manifest(ledger, &c)?;
-        let dp = crate::feed::plan(&c.to_build(&d.sap.to_lowercase()), &m, "en_US");
+        let dp = crate::feed::plan(&c.to_build(&d.sap.to_lowercase()), &m, &plan.language);
         keep.push(d.clone());
         deps.push((dp, raw));
     }
@@ -377,7 +377,9 @@ fn plan_job(
 fn resolve_job(ledger: &crate::ledger::Ledger, job: &mut Job) -> Result<()> {
     let (m, raw) = manifest(ledger, &job.target)?;
     let opts = crate::updates::update_plan_opts(&job.app);
-    let mut plan = crate::feed::plan_with(&job.target.to_build(&job.app.id), &m, "en_US", &opts);
+    // The update keeps the language Adobe's record says the app was installed in.
+    let lang = opts.language.clone().unwrap_or_else(|| "en_US".to_string());
+    let mut plan = crate::feed::plan_with(&job.target.to_build(&job.app.id), &m, &lang, &opts);
     job.deps = plan_deps(ledger, &mut plan)?;
     // ⛔ EVERY planned package is staged, not only the changed ones. HDPIM's update mode checks
     // that each package it selects is in the ESD folder, including an unchanged one it only
@@ -388,7 +390,7 @@ fn resolve_job(ledger: &crate::ledger::Ledger, job: &mut Job) -> Result<()> {
     if job.adopt_needed {
         if let Some(a) = &job.adopt {
             let (am, araw) = manifest(ledger, a)?;
-            let mut ap = crate::feed::plan(&a.to_build(&job.app.id), &am, "en_US");
+            let mut ap = crate::feed::plan(&a.to_build(&job.app.id), &am, &lang);
             // The adoption install names the same dependencies as the update.
             ap.dependencies = plan.dependencies.clone();
             job.adopt_plan = Some((ap, araw));
@@ -1051,7 +1053,7 @@ mod tests {
             id: id.into(), name: id.into(), sap: "PPRO".into(), dir: format!("Adobe {id} {year}"),
             install_dir: "/x".into(), exe: None, year: Some(year), version: Some(version.into()), exact: true,
             codex: None, base: None, build_guid: None, managed_by: Managed::Hdpim, consistent: true,
-            sources: Default::default(), packages: Default::default(), modules: vec![], notes: vec![],
+            sources: Default::default(), packages: Default::default(), modules: vec![], language: None, notes: vec![],
         }
     }
 
