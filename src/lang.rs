@@ -15,6 +15,15 @@ use anyhow::{bail, Result};
 
 use crate::feed::Manifest;
 
+/// Every language Creative Cloud installs its own components in: the `InstallLang` list hdpim.db records for
+/// COSY, CCXP, UXPW and UAM (lab prefix, 2026-10-19). An app whose manifest has NO language-specific packages
+/// (Audition: one `-mul` package carries every language) is offered in these; the installer is told which.
+pub const ADOBE_LOCALES: &[&str] = &[
+    "cs_CZ", "da_DK", "de_DE", "el_GR", "en_AE", "en_GB", "en_IL", "en_US", "es_ES", "es_MX", "fi_FI", "fil_PH",
+    "fr_CA", "fr_FR", "fr_MA", "hi_IN", "hu_HU", "id_ID", "it_IT", "ja_JP", "ko_KR", "ms_MY", "nb_NO", "nl_NL",
+    "pl_PL", "pt_BR", "ro_RO", "ru_RU", "sv_SE", "th_TH", "tr_TR", "uk_UA", "vi_VN", "zh_CN", "zh_TW",
+];
+
 /// The languages this manifest's packages are offered in, sorted ("de_DE", "en_US", ...).
 pub fn available(manifest: &Manifest) -> Vec<String> {
     let mut out: Vec<String> = manifest
@@ -68,16 +77,19 @@ fn normalize(s: &str) -> Option<String> {
 
 /// The locale to install, and a sentence saying why (for the log and `--json` output).
 pub fn choose(requested: Option<&str>, desktop: Option<&str>, available: &[String]) -> Result<(String, String)> {
+    let all: Vec<String>;
+    let available = if available.is_empty() {
+        all = ADOBE_LOCALES.iter().map(|s| s.to_string()).collect();
+        &all[..]
+    } else {
+        available
+    };
     if let Some(r) = requested {
         let want = normalize(r).unwrap_or_else(|| r.to_string());
         if available.iter().any(|a| *a == want) {
             return Ok((want.clone(), format!("{want} (requested)")));
         }
         bail!("this app is not offered in '{r}'. Adobe offers it in: {}", available.join(", "));
-    }
-    if available.is_empty() {
-        // A manifest with no language-conditional packages: nothing to choose between.
-        return Ok(("en_US".into(), "en_US (the app has no language packages)".into()));
     }
     if let Some(d) = desktop {
         if available.iter().any(|a| a == d) {
@@ -144,6 +156,9 @@ mod tests {
         assert_eq!(choose(None, None, &a).unwrap().0, "en_US");
         assert_eq!(choose(Some("fr_FR"), Some("de_DE"), &a).unwrap().0, "fr_FR");
         assert!(choose(Some("xx_XX"), None, &a).is_err());
-        assert_eq!(choose(None, Some("de_DE"), &[]).unwrap().0, "en_US");
+        // One package carries every language (Audition): Adobe's own list applies.
+        assert_eq!(choose(None, Some("de_AT"), &[]).unwrap().0, "de_DE");
+        assert_eq!(choose(Some("ja_JP"), None, &[]).unwrap().0, "ja_JP");
+        assert!(choose(Some("xx_XX"), None, &[]).is_err());
     }
 }
