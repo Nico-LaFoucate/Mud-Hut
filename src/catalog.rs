@@ -68,6 +68,11 @@ pub fn apps() -> Vec<App> {
               exe: "Adobe Audition.exe", categories: "AudioVideo;Audio;AudioVideoEditing;", mime: &[] },
         App { id: "indesign",     name: "InDesign", sap: "IDSN", dir_prefix: "Adobe InDesign",
               exe: "InDesign.exe", categories: "Graphics;Publishing;", mime: &[] },
+        // Bridge = Adobe's file browser (KBRG; depends on Camera Raw, ACR). InCopy = InDesign's editorial companion (AICY).
+        App { id: "bridge",       name: "Bridge", sap: "KBRG", dir_prefix: "Adobe Bridge",
+              exe: "Adobe Bridge.exe", categories: "Graphics;Photography;Viewer;", mime: &[] },
+        App { id: "incopy",       name: "InCopy", sap: "AICY", dir_prefix: "Adobe InCopy",
+              exe: "InCopy.exe", categories: "Office;WordProcessor;Publishing;", mime: &[] },
     ]
 }
 
