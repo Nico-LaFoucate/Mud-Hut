@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "serial": 6,
- "updated": "2026-11-14T20:00:00Z",
+ "serial": 7,
+ "updated": "2026-12-03T20:00:00Z",
  "draft": false,
  "note": "Adobe builds verified on Neutron. Builds not listed here are offered as \"not yet verified\".",
  "default_policy": "hold",
@@ -307,6 +307,34 @@
       "min_runtime": null,
       "date": "2026-11-14",
       "source": "2027 suite lab check 2026-11-14, runtime 11.10-200: installed from Adobe by Mud Hut, started signed in; new document, typing, Place, Type > Font, PDF export; the first launch builds InDesign's font cache once: Adobe InDesign 2027"
+     }
+    ],
+    "blocked": []
+   }
+  },
+  "KBRG": {
+   "17.0": {
+    "verified": [
+     {
+      "build": "17.0.0.92",
+      "build_guid": "4701d366-23c0-406b-b989-42a17304ec4e",
+      "min_runtime": null,
+      "date": "2026-12-03",
+      "source": "his desktop 2026-12-03, runtime 11.10-238: installed from Adobe by Mud Hut 0.3.13, started signed in (with Camera Raw 19.0.0.544): Adobe Bridge 2027"
+     }
+    ],
+    "blocked": []
+   }
+  },
+  "AICY": {
+   "22.0": {
+    "verified": [
+     {
+      "build": "22.0.0.104",
+      "build_guid": "049948cb-d794-4378-9841-f44f9c73b215",
+      "min_runtime": null,
+      "date": "2026-12-03",
+      "source": "his desktop 2026-12-03, runtime 11.10-238: installed from Adobe by Mud Hut 0.3.13, started signed in; a rare first launch can open without drawing its page (known issue): Adobe InCopy 2027"
      }
     ],
     "blocked": []
