@@ -138,7 +138,7 @@ pub(crate) fn cmd_repair(em: &Emitter, prefix: &Path) -> Result<()> {
 /// End the prefix's wine session with no app open: Adobe's helpers are closed by
 /// `neutron teardown` (the full, graceful one; it runs only when no app is open), then wait for
 /// every process of the prefix to be gone, so the registry files on disk are complete.
-fn quiesce(em: &Emitter, prefix: &Path) -> Result<()> {
+pub(crate) fn quiesce(em: &Emitter, prefix: &Path) -> Result<()> {
     let b = crate::busy::scan(prefix);
     if b.blocking() {
         return Err(busy_failure(&b, "This"));
@@ -486,7 +486,7 @@ fn apply_job(em: &Emitter, cfg: &crate::hdpim::Config, prefix: &Path, job: &Job)
 /// Roll back after a failure: end the wine session, put the snapshot back (all three hives),
 /// re-provision. Returns notes; Err = the rollback itself failed.
 /// The wine this prefix is stamped for (provision keeps the prefix on it).
-fn stamped_wine(prefix: &Path) -> Option<PathBuf> {
+pub(crate) fn stamped_wine(prefix: &Path) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     crate::hdpim::runtime_for_prefix(&home, prefix)
 }

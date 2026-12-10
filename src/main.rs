@@ -32,6 +32,7 @@ mod lang;
 mod net;
 mod offline;
 mod pe;
+mod remove;
 mod snapshot;
 mod source;
 mod state;
@@ -181,6 +182,22 @@ enum Cmd {
         /// With --prune: keep this many newest copies per app.
         #[arg(long, default_value_t = 0)]
         keep: usize,
+    },
+    /// Remove one Adobe app from a prefix with Adobe's own uninstaller, as Creative Cloud does: your
+    /// settings, presets and plug-ins stay. Then `neutron prefix provision` removes its menu entry.
+    /// Refuses (exit 3) while any Adobe app runs in the prefix. A copy without Adobe's records
+    /// (copied from Windows) cannot be removed this way and is left in place.
+    Remove {
+        /// App id (e.g. mediaencoder). See `mudhut apps`.
+        app: String,
+        #[arg(long)]
+        prefix: PathBuf,
+        /// Which version, when more than one is installed: its year (2026), major (26) or build.
+        #[arg(long)]
+        version: Option<String>,
+        /// Report what would be removed, changing nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Resolve + download an app from Adobe (feed -> buildGuid -> manifest -> plan
     /// -> fetch+verify). Without --dest, reports the plan and downloads nothing.
@@ -340,6 +357,7 @@ fn main() -> ExitCode {
         }
         Cmd::Accc => download::prefetch_accc(&em),
         Cmd::Repair { prefix } => update::cmd_repair(&em, &prefix),
+        Cmd::Remove { app, prefix, version, dry_run } => remove::cmd_remove(&em, &app, &prefix, version.as_deref(), dry_run),
         Cmd::Download { app, lang, dest, core_only, only, allow_unverified } => {
             feed::cmd_download(&em, &app, &lang, dest.as_deref(), core_only, only.as_deref(), allow_unverified)
         }

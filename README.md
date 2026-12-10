@@ -51,6 +51,7 @@ mudhut check-updates --prefix <dir> | --all-prefixes   # newer builds Adobe offe
 mudhut update --prefix <dir> <app>... | --all       # update in place within the yearly version [--to BUILD] [--allow-unverified] [--no-snapshot] [--dry-run]
 mudhut rollback --prefix <dir> [--app <app>]        # put back the version an update replaced
 mudhut snapshots --prefix <dir>                     # list the rollback copies kept in a prefix
+mudhut remove <app> --prefix <dir> [--version <year>]   # remove an app with Adobe's own uninstaller; your settings stay [--dry-run]
 
 # A new yearly version beside the old one (optionally removing the old one afterwards):
 mudhut install <app> --method download --prefix <dir> --version <major> [--remove-previous]

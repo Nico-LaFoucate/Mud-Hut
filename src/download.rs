@@ -366,15 +366,9 @@ fn remove_previous_majors(
         .cloned()
         .collect();
     for old in olds {
-        let (codex, base) = (old.codex.clone(), old.base().unwrap_or_default().to_string());
-        let platform = old.meta.get("Platform").cloned().unwrap_or_else(|| "win64".into());
+        let codex = old.codex.clone();
         em.progress("remove-previous", 50, &format!("removing {name} {codex} (your settings stay)"));
-        let dir = std::env::temp_dir().join(format!("mudhut-uninstall-{}-{}", std::process::id(), codex));
-        let xml = crate::driver::write_uninstall_xml(&dir, &plan.name, &plan.sap, &codex, &base, &platform)?;
-        let expect = crate::hdpim::Expect { sap: plan.sap.clone(), base: base.clone(), build: None };
-        let r = crate::hdpim::run_hdpim(em, cfg, prefix, crate::hdpim::Op::Uninstall, &xml, &dir, &expect, cat);
-        let _ = fs::remove_dir_all(&dir);
-        match r {
+        match uninstall_product(em, cfg, prefix, cat, &plan.name, &old) {
             Ok(_) => out.push(serde_json::json!({"version": old.build(), "removed": true})),
             Err(e) => {
                 em.note(&format!("could not remove {name} {codex}: {e:#}"));
@@ -393,6 +387,29 @@ fn remove_previous_majors(
         }
     }
     Ok(out)
+}
+
+/// Remove one installed product (a row of Adobe's record, hdpim.db) with Adobe's own uninstaller:
+/// `hdpimUnInstallProduct` with `DeleteUserPreferences=false`, as Creative Cloud's "Remove" does by
+/// default, so the user's settings, presets and plug-ins stay. `name` is the product's name as
+/// Adobe spells it ("Photoshop", "Media Encoder"). Ok once HDPIM's record no longer lists the
+/// (SAP, base) row (run_hdpim checks that). `mudhut remove` and `install --remove-previous`.
+pub(crate) fn uninstall_product(
+    em: &Emitter,
+    cfg: &crate::hdpim::Config,
+    prefix: &Path,
+    cat: &crate::catalog::App,
+    name: &str,
+    old: &crate::hdpimdb::Product,
+) -> Result<()> {
+    let (codex, base) = (old.codex.clone(), old.base().unwrap_or_default().to_string());
+    let platform = old.meta.get("Platform").cloned().unwrap_or_else(|| "win64".into());
+    let dir = std::env::temp_dir().join(format!("mudhut-uninstall-{}-{}", std::process::id(), codex));
+    let xml = crate::driver::write_uninstall_xml(&dir, name, &old.sap, &codex, &base, &platform)?;
+    let expect = crate::hdpim::Expect { sap: old.sap.clone(), base, build: None };
+    let r = crate::hdpim::run_hdpim(em, cfg, prefix, crate::hdpim::Op::Uninstall, &xml, &dir, &expect, cat);
+    let _ = fs::remove_dir_all(&dir);
+    r.map(|_| ())
 }
 
 /// Stage `<products>/<SAP>/Application.json` (the raw manifest) — HDPIM's ESD layout.
