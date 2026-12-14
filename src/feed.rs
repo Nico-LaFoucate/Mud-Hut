@@ -76,6 +76,10 @@ pub struct Module {
     pub display_name: String,
     pub deployment: String,
     pub packages: Vec<String>,
+    /// Adobe's `RequiresUserConsent`: Creative Cloud installs the module only when the user ticks
+    /// it (After Effects' "Cinema 4D by Maxon", `AEFT-maxon`, the only one in Adobe's manifests
+    /// as of 2026-12).
+    pub requires_consent: bool,
 }
 
 impl Module {
@@ -84,6 +88,19 @@ impl Module {
     /// (<language>)", and its `<SAP>-esl_lp_<lang>` id.
     pub fn is_speech_pack(&self) -> bool {
         self.display_name.starts_with("Speech to Text") || self.id.contains("-esl_lp_")
+    }
+}
+
+/// After Effects' Cinema 4D module: Adobe's "Cinema 4D by Maxon", which installs Maxon Cinema 4D
+/// through a custom hook. Asked for with `install --cinema-4d`; removed with `remove cinema-4d`.
+pub const CINEMA_4D_MODULE: &str = "AEFT-maxon";
+
+/// `true`, `"true"` or `"True"` (Adobe's JSON has used both a boolean and a string for flags).
+fn json_true(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
     }
 }
 
@@ -103,6 +120,7 @@ impl Manifest {
                     display_name: m.get("DisplayName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     deployment: m.get("DeploymentType").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     packages,
+                    requires_consent: json_true(m.get("RequiresUserConsent")),
                 })
             })
             .collect()
@@ -179,7 +197,8 @@ pub struct DownloadPlan {
     /// The modules to install, named in the DriverInfo's `<Modules>`. Empty when every module
     /// of the app is planned: the DriverInfo then carries no `<Modules>`, exactly as before.
     pub modules: Vec<String>,
-    /// Modules left out (the speech-to-text packs unless asked for).
+    /// Modules left out (the speech-to-text packs and the modules Adobe installs only with the
+    /// user's consent, unless asked for).
     pub skipped_modules: Vec<String>,
     /// Bytes the skipped modules would have added.
     pub skipped_bytes: u64,
@@ -193,6 +212,9 @@ pub struct PlanOpts {
     pub major: Option<u64>,
     /// Include the speech-to-text language packs (default off, as in Creative Cloud).
     pub speech_packs: bool,
+    /// Modules asked for by id that are otherwise left out: a module Adobe installs only with the
+    /// user's consent (`install --cinema-4d` = [`CINEMA_4D_MODULE`]).
+    pub with_modules: Vec<String>,
     /// Modules that are installed already and must stay (an update keeps what the user has).
     pub keep_modules: Vec<String>,
     /// With `major`: a build Neutron has not verified may be chosen (the user confirmed it).
@@ -505,17 +527,32 @@ pub fn plan(build: &Build, manifest: &Manifest, language: &str) -> DownloadPlan 
 
 /// Compute the download plan. Includes unconditional (core) packages + those whose Condition
 /// matches the language and machine, and every module except the speech-to-text language packs
-/// (unless `opts.speech_packs`, or the module is in `opts.keep_modules`).
+/// and the modules Adobe installs only with the user's consent (unless asked for with
+/// `opts.speech_packs` / `opts.with_modules`, or the module is in `opts.keep_modules`).
 ///
 /// ⭐ Speech packs default OFF (operator decision, 2026-10-16): Creative Cloud does not install
 /// them by default (a Windows-installed Premiere 26.3 has none of the 16), and planning every
 /// module made a default Premiere install about 14.5 GB larger, repeated by every update.
+///
+/// ⭐ Consent modules default OFF (operator decision, 2026-12-14, Neutron Discussion #68): Adobe
+/// marks After Effects' "Cinema 4D by Maxon" `RequiresUserConsent`, and Creative Cloud installs it
+/// only when the user ticks it. Mud Hut installed it with every After Effects (about 1.8 GB:
+/// Maxon Cinema 4D plus Adobe's 500 MB copy of its installer). The rule is Adobe's flag, not a
+/// list of names, so a future consent module is left out the same way.
 pub fn plan_with(build: &Build, manifest: &Manifest, language: &str, opts: &PlanOpts) -> DownloadPlan {
     let modules = manifest.module_list();
     let module_of = |pkg: &str| modules.iter().find(|m| m.packages.iter().any(|p| p == pkg));
     let wanted = |m: &Module| match &opts.only_modules {
         Some(only) => only.iter().any(|k| k == &m.id),
-        None => !m.is_speech_pack() || opts.speech_packs || opts.keep_modules.iter().any(|k| k == &m.id),
+        None => {
+            let asked = opts.with_modules.iter().chain(&opts.keep_modules).any(|k| k == &m.id);
+            let default_on = if m.is_speech_pack() {
+                opts.speech_packs
+            } else {
+                !m.requires_consent
+            };
+            default_on || asked
+        }
     };
 
     let mut packages = Vec::new();
@@ -860,6 +897,81 @@ mod plan_tests {
         let names: Vec<&str> = upd.packages.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, vec!["AdobePremierePro26AllTrial", "AdobePremierePro26AllTrial-OptionalHEVCCodec"]);
         assert_eq!(upd.modules, vec!["PPRO-OptionalHEVCCodec"]);
+    }
+
+    /// A trimmed After Effects-shaped manifest, as Adobe's AEFT 26.5.0.89 has it: core, Object Mask,
+    /// the HEVC codec and "Cinema 4D by Maxon" (`RequiresUserConsent: true`).
+    fn aeft() -> Manifest {
+        serde_json::from_str(r#"{
+          "Name":"After Effects","SAPCode":"AEFT","ProductVersion":"26.5.0.89","BaseVersion":"26.0",
+          "Packages":{"Package":[
+            {"Type":"core","PackageName":"AdobeAfterEffects26AllTrial","DownloadSize":3000,"Path":"/a/core.zip","PackageVersion":"26.5.0.89"},
+            {"Type":"non-core","PackageName":"AdobeAfterEffects26AllTrial-ObjectMask","DownloadSize":600,"Path":"/a/om.zip","PackageVersion":"26.5.0.89"},
+            {"Type":"non-core","PackageName":"AdobeAfterEffects26AllTrial-OptionalHEVCCodec","DownloadSize":17,"Path":"/a/hevc.zip","PackageVersion":"26.5.0.89"},
+            {"Type":"non-core","PackageName":"AdobeAfterEffects26AllTrial_maxon","DownloadSize":517,"Path":"/a/maxon.zip","PackageVersion":"26.5.0.89"}
+          ]},
+          "Modules":{"Module":[
+            {"Id":"AEFT-ObjectMask","DisplayName":"Object Mask","DeploymentType":"Deferred","ReferencePackages":{"ReferencePackage":["AdobeAfterEffects26AllTrial-ObjectMask"]}},
+            {"Id":"AEFT-OptionalHEVCCodec","DisplayName":"Optional HEVC codec","DeploymentType":"OnDemand","ReferencePackages":{"ReferencePackage":["AdobeAfterEffects26AllTrial-OptionalHEVCCodec"]}},
+            {"Id":"AEFT-maxon","DisplayName":"Cinema 4D by Maxon","DeploymentType":"Deferred","RequiresUserConsent":true,"ReferencePackages":{"ReferencePackage":["AdobeAfterEffects26AllTrial_maxon"]}}
+          ]}
+        }"#).unwrap()
+    }
+
+    fn ae_build() -> Build {
+        Build { app_id: "aftereffects".into(), sap: "AEFT".into(), feed_version: "26.5".into(),
+                product_version: "26.5.0.89".into(), platform: "win64".into(), build_guid: "g".into(),
+                verified: None, newest: None }
+    }
+
+    #[test]
+    fn consent_modules_are_read_from_the_manifest() {
+        let m = aeft().module_list();
+        let consent: Vec<&str> = m.iter().filter(|x| x.requires_consent).map(|x| x.id.as_str()).collect();
+        assert_eq!(consent, vec![CINEMA_4D_MODULE]);
+        // Adobe has spelled flags as strings too.
+        let s: Manifest = serde_json::from_str(r#"{"Modules":{"Module":[{"Id":"X-a","RequiresUserConsent":"true"},{"Id":"X-b","RequiresUserConsent":false}]}}"#).unwrap();
+        assert_eq!(s.module_list().iter().map(|x| x.requires_consent).collect::<Vec<_>>(), vec![true, false]);
+    }
+
+    #[test]
+    fn cinema_4d_is_off_by_default_and_out_of_the_request() {
+        let p = plan(&ae_build(), &aeft(), "en_US");
+        assert!(!p.packages.iter().any(|x| x.name.ends_with("_maxon")), "no Cinema 4D package is downloaded");
+        assert_eq!(p.skipped_modules, vec![CINEMA_4D_MODULE]);
+        assert_eq!(p.skipped_bytes, 517);
+        // The DriverInfo names what IS installed, so Adobe's record (and every update after it) has no AEFT-maxon.
+        assert_eq!(p.modules, vec!["AEFT-ObjectMask", "AEFT-OptionalHEVCCodec"]);
+        let dir = std::env::temp_dir().join(format!("mudhut-c4d-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = std::fs::read_to_string(crate::driver::write_driver_xml(&p, &dir).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(xml.contains("<Id>AEFT-ObjectMask</Id>") && !xml.contains("AEFT-maxon"), "{xml}");
+    }
+
+    #[test]
+    fn cinema_4d_opt_in_installs_every_module_as_before() {
+        let p = plan_with(&ae_build(), &aeft(), "en_US", &PlanOpts { with_modules: vec![CINEMA_4D_MODULE.into()], ..Default::default() });
+        assert!(p.packages.iter().any(|x| x.name == "AdobeAfterEffects26AllTrial_maxon"));
+        assert!(p.skipped_modules.is_empty());
+        assert!(p.modules.is_empty(), "nothing left out -> no <Modules>, exactly the DriverInfo every AE install had");
+        // --speech-packs does not opt in to Cinema 4D.
+        let s = plan_with(&ae_build(), &aeft(), "en_US", &PlanOpts { speech_packs: true, ..Default::default() });
+        assert_eq!(s.skipped_modules, vec![CINEMA_4D_MODULE]);
+    }
+
+    #[test]
+    fn an_update_keeps_cinema_4d_exactly_when_the_record_has_it() {
+        let rec_with = vec!["AEFT-ObjectMask".to_string(), "AEFT-OptionalHEVCCodec".into(), CINEMA_4D_MODULE.into()];
+        let kept = plan_with(&ae_build(), &aeft(), "en_US", &PlanOpts { only_modules: Some(rec_with), ..Default::default() });
+        assert!(kept.packages.iter().any(|x| x.name.ends_with("_maxon")), "a prefix that has it keeps it");
+        let rec_without = vec!["AEFT-ObjectMask".to_string(), "AEFT-OptionalHEVCCodec".into()];
+        let gone = plan_with(&ae_build(), &aeft(), "en_US", &PlanOpts { only_modules: Some(rec_without), ..Default::default() });
+        assert!(!gone.packages.iter().any(|x| x.name.ends_with("_maxon")), "after `remove cinema-4d` an update does not bring it back");
+        assert_eq!(gone.skipped_modules, vec![CINEMA_4D_MODULE]);
+        // A reinstall over a recorded AE keeps what the record has (keep_modules).
+        let re = plan_with(&ae_build(), &aeft(), "en_US", &PlanOpts { keep_modules: vec![CINEMA_4D_MODULE.into()], ..Default::default() });
+        assert!(re.skipped_modules.is_empty());
     }
 
     #[test]

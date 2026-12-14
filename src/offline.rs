@@ -77,6 +77,7 @@ pub fn install(
     prefix: &Path,
     dry_run: bool,
     lang: Option<&str>,
+    with_modules: &[String],
 ) -> Result<()> {
     let app_id = app.context(
         "`--method offline` installs one app at a time — pass an app id (e.g. photoshop)",
@@ -115,7 +116,8 @@ pub fn install(
     let (lang, why) = crate::lang::choose(lang, crate::lang::desktop_language().as_deref(),
                                           &crate::lang::available(&manifest))?;
     em.note(&format!("install language: {why}"));
-    let mut plan = crate::feed::plan(&build, &manifest, &lang);
+    let opts = crate::feed::PlanOpts { with_modules: with_modules.to_vec(), ..Default::default() };
+    let mut plan = crate::feed::plan_with(&build, &manifest, &lang, &opts);
     if plan.packages.is_empty() {
         bail!("the staged {} manifest lists no {lang} packages", cat.name);
     }

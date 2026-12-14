@@ -456,7 +456,7 @@ fn apply_job(em: &Emitter, cfg: &crate::hdpim::Config, prefix: &Path, job: &Job)
         em.progress("apply", 20, &format!("registering the copied {} {} with Adobe's installer", job.app.name, ap.product_version));
         let xml_dir = job.adopt_roots.get(&ap.sap).cloned().context("adopt staged")?;
         let drv = crate::driver::write_driver_xml_roots(ap, &xml_dir, &job.adopt_roots, &crate::driver::Request::default())?;
-        let expect = Expect { sap: ap.sap.clone(), base: ap.base_version.clone(), build: Some(ap.product_version.clone()) };
+        let expect = Expect { sap: ap.sap.clone(), base: ap.base_version.clone(), build: Some(ap.product_version.clone()), without_module: None };
         crate::hdpim::run_hdpim(em, cfg, prefix, Op::Install, &drv, &xml_dir, &expect, &cat)?;
     }
     // A recorded install (or a just-adopted copy) gets Adobe's update entry point; a copy whose
@@ -466,7 +466,7 @@ fn apply_job(em: &Emitter, cfg: &crate::hdpim::Config, prefix: &Path, job: &Job)
     let xml_dir = job.roots.get(&plan.sap).cloned().context("staged")?;
     let req = crate::driver::Request { delete_user_preferences: Some(false) };
     let drv = crate::driver::write_driver_xml_roots(plan, &xml_dir, &job.roots, &req)?;
-    let expect = Expect { sap: plan.sap.clone(), base: plan.base_version.clone(), build: Some(plan.product_version.clone()) };
+    let expect = Expect { sap: plan.sap.clone(), base: plan.base_version.clone(), build: Some(plan.product_version.clone()), without_module: None };
     crate::hdpim::run_hdpim(em, cfg, prefix, op, &drv, &xml_dir, &expect, &cat)?;
 
     em.set_stage(None);

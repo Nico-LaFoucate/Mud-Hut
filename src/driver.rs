@@ -169,6 +169,35 @@ fn render(plan: &DownloadPlan, esd: &dyn Fn(&str) -> String, req: &Request) -> S
 /// product (`ProductVersion` column, e.g. "26.3"): a request for another spelling finds nothing
 /// and fails with error 130 (lab, 2026-10-16).
 pub fn write_uninstall_xml(xml_dir: &Path, name: &str, sap: &str, codex: &str, base: &str, platform: &str) -> Result<PathBuf> {
+    write_uninstall_modules_xml(xml_dir, name, sap, codex, base, platform, &[])
+}
+
+/// The request for `hdpimUnInstallProduct` that removes only `modules` of the product, as Creative
+/// Cloud removes an add-on: `/ProductInfo/Modules/Module/Id`, nothing else. HDPIM then runs the
+/// "uninstall module workflow": it logs "Module AEFT-maxon selected for uninstallation", rejects
+/// every other package ("rejected for Uninstall as module configuration does not apply"), runs the
+/// module package's own uninstall .pimx, and drops the module from the record's `modules` and its
+/// package rows, keeping the product (lab 2026-12-14, After Effects 26.3, AEFT-maxon). Empty
+/// `modules` = the whole product.
+pub fn write_uninstall_modules_xml(
+    xml_dir: &Path,
+    name: &str,
+    sap: &str,
+    codex: &str,
+    base: &str,
+    platform: &str,
+    modules: &[String],
+) -> Result<PathBuf> {
+    let modules = if modules.is_empty() {
+        String::new()
+    } else {
+        let mut m = String::from("    <Modules>\n");
+        for id in modules {
+            m.push_str(&format!("      <Module>\n        <Id>{}</Id>\n      </Module>\n", esc(id)));
+        }
+        m.push_str("    </Modules>\n");
+        m
+    };
     let xml = format!(
         "<DriverInfo>\n\
          \x20 <ProductInfo>\n\
@@ -179,6 +208,7 @@ pub fn write_uninstall_xml(xml_dir: &Path, name: &str, sap: &str, codex: &str, b
          \x20   <Platform>{platform}</Platform>\n\
          \x20   <IsNonCCProduct>false</IsNonCCProduct>\n\
          \x20   <IsNglEnabled>true</IsNglEnabled>\n\
+         {modules}\
          \x20 </ProductInfo>\n\
          \x20 <RequestInfo>\n\
          \x20   <InstallDir>C:\\Program Files\\Adobe</InstallDir>\n\
@@ -191,6 +221,7 @@ pub fn write_uninstall_xml(xml_dir: &Path, name: &str, sap: &str, codex: &str, b
         codex = esc(codex),
         base = esc(base),
         platform = esc(platform),
+        modules = modules,
     );
     fs::create_dir_all(xml_dir).with_context(|| format!("creating {}", xml_dir.display()))?;
     let path = xml_dir.join("uninstall.xml");
@@ -293,6 +324,12 @@ mod tests {
         let u = write_uninstall_xml(&xml_dir, "Audition", "AUDT", "26.3", "26.0", "win64").unwrap();
         let ux = std::fs::read_to_string(&u).unwrap();
         assert!(ux.contains("<CodexVersion>26.3</CodexVersion>") && !ux.contains("EsdDirectory") && !ux.contains("Dependenc"), "{ux}");
+        assert!(!ux.contains("<Modules>"), "a whole-product uninstall names no module: {ux}");
+        let m = write_uninstall_modules_xml(&xml_dir, "After Effects", "AEFT", "26.3", "26.0", "win64", &["AEFT-maxon".into()]).unwrap();
+        let mx = std::fs::read_to_string(&m).unwrap();
+        // The lab-proven module-uninstall shape: Id only (no Baseline, no installType), inside ProductInfo.
+        assert!(mx.contains("    <IsNglEnabled>true</IsNglEnabled>\n    <Modules>\n      <Module>\n        <Id>AEFT-maxon</Id>\n      </Module>\n    </Modules>\n  </ProductInfo>"), "{mx}");
+        assert!(!mx.contains("Baseline") && !mx.contains("installType") && mx.contains("<DeleteUserPreferences>false</DeleteUserPreferences>"), "{mx}");
         let _ = std::fs::remove_dir_all(&xml_dir);
     }
 }

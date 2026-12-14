@@ -57,6 +57,18 @@ pub fn install(
                                           &crate::lang::available(&manifest))?;
     em.note(&format!("install language: {why}"));
     let mut plan = crate::feed::plan_with(&build, &manifest, &lang, opts);
+    // Installing over a recorded copy of the same version (a newer build of it): keep the modules
+    // Adobe's record lists, as an update does. A prefix whose After Effects has Cinema 4D keeps it;
+    // only `mudhut remove cinema-4d` takes it out.
+    let recorded = recorded_modules(prefix, &plan.sap, &plan.base_version);
+    if recorded.iter().any(|m| plan.skipped_modules.contains(m)) {
+        let mut o = opts.clone();
+        o.keep_modules.extend(recorded);
+        plan = crate::feed::plan_with(&build, &manifest, &lang, &o);
+    }
+    if !plan.skipped_modules.is_empty() {
+        em.note(&format!("left out (as Creative Cloud does by default): {}", skipped_names(&manifest, &plan.skipped_modules)));
+    }
     let dep_builds = crate::feed::resolve_dependencies(em, &ledger, &plan.dependencies, minimal)?;
 
     // The DriverInfo's dependency list must match what's actually staged: keep only
@@ -116,7 +128,7 @@ pub fn install(
                 "label": crate::version::label(&plan.product_version),
                 "newest_label": build.newest.as_deref().map(crate::version::label),
                 "packages": plan.packages.len(), "download_bytes": plan.total_bytes,
-                "modules": plan.modules, "dependencies": dep_saps,
+                "modules": plan.modules, "skipped_modules": plan.skipped_modules, "dependencies": dep_saps,
                 "prefix": prefix.display().to_string(),
             }));
         }
@@ -310,6 +322,7 @@ pub(crate) fn hdpim_install_and_provision_opts(
         sap: plan.sap.clone(),
         base: plan.base_version.clone(),
         build: Some(plan.product_version.clone()),
+        without_module: None,
     };
     let exe = crate::hdpim::install(em, &cfg, prefix, cat, &expect, driver_xml, products, dry_run)?;
 
@@ -406,10 +419,36 @@ pub(crate) fn uninstall_product(
     let platform = old.meta.get("Platform").cloned().unwrap_or_else(|| "win64".into());
     let dir = std::env::temp_dir().join(format!("mudhut-uninstall-{}-{}", std::process::id(), codex));
     let xml = crate::driver::write_uninstall_xml(&dir, name, &old.sap, &codex, &base, &platform)?;
-    let expect = crate::hdpim::Expect { sap: old.sap.clone(), base, build: None };
+    let expect = crate::hdpim::Expect { sap: old.sap.clone(), base, build: None, without_module: None };
     let r = crate::hdpim::run_hdpim(em, cfg, prefix, crate::hdpim::Op::Uninstall, &xml, &dir, &expect, cat);
     let _ = fs::remove_dir_all(&dir);
     r.map(|_| ())
+}
+
+/// The modules Adobe's record lists for (sap, base) in `prefix`; empty without a record.
+fn recorded_modules(prefix: &Path, sap: &str, base: &str) -> Vec<String> {
+    match crate::hdpimdb::Db::read(prefix) {
+        Ok(Some(db)) => db.product(sap, base).map(|p| p.modules()).unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
+/// "Cinema 4D by Maxon (--cinema-4d), 16 speech-to-text packs (--speech-packs)" for the note.
+fn skipped_names(manifest: &crate::feed::Manifest, ids: &[String]) -> String {
+    let mods = manifest.module_list();
+    let speech = mods.iter().filter(|m| ids.contains(&m.id) && m.is_speech_pack()).count();
+    let mut parts: Vec<String> = mods
+        .iter()
+        .filter(|m| ids.contains(&m.id) && !m.is_speech_pack())
+        .map(|m| {
+            let name = if m.display_name.is_empty() { m.id.clone() } else { m.display_name.clone() };
+            if m.id == crate::feed::CINEMA_4D_MODULE { format!("{name} (ask with --cinema-4d)") } else { name }
+        })
+        .collect();
+    if speech > 0 {
+        parts.push(format!("{speech} speech-to-text language pack(s) (ask with --speech-packs)"));
+    }
+    parts.join(", ")
 }
 
 /// Stage `<products>/<SAP>/Application.json` (the raw manifest) — HDPIM's ESD layout.

@@ -247,6 +247,9 @@ pub struct Expect {
     /// Install/update: the BuildVersion hdpim.db must record for (sap, base).
     /// Uninstall: None, and the (sap, base) row must be gone.
     pub build: Option<String>,
+    /// A module uninstall (`build` = the installed build): the (sap, base) row must stay at that
+    /// build and its `modules` must no longer list this module.
+    pub without_module: Option<String>,
 }
 
 /// Full install: prereqs -> seed runtime -> HDPIM install -> verify. `packages_dir`
@@ -770,8 +773,17 @@ fn record_matches(prefix: &Path, expect: &Expect) -> (bool, String) {
             Ok(Some(db)) => {
                 let p = db.product(&expect.sap, &expect.base);
                 seen = p.and_then(|p| p.build()).map(|b| b.to_string()).unwrap_or_else(|| "no record".into());
+                if let (Some(m), Some(p)) = (&expect.without_module, p) {
+                    if p.modules().iter().any(|x| x == m) {
+                        seen = format!("{seen} with module {m} still recorded");
+                    }
+                }
+                let module_gone = match (&expect.without_module, p) {
+                    (Some(m), Some(p)) => !p.modules().iter().any(|x| x == m),
+                    _ => true,
+                };
                 let ok = match (&expect.build, p) {
-                    (Some(want), Some(p)) => p.build().map(|b| crate::version::eq(b, want)).unwrap_or(false),
+                    (Some(want), Some(p)) => module_gone && p.build().map(|b| crate::version::eq(b, want)).unwrap_or(false),
                     (Some(_), None) => false,
                     (None, p) => p.is_none(),
                 };
@@ -1087,7 +1099,7 @@ fn verify(exe: &Path) -> Result<()> {
 // --- helpers ---------------------------------------------------------------
 
 /// A `wine` Command pre-seeded with the prefix + a quiet debug channel.
-fn wine(cfg: &Config, prefix: &Path, args: &[&str]) -> Command {
+pub(crate) fn wine(cfg: &Config, prefix: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(&cfg.wine);
     c.env("WINEPREFIX", prefix)
         // ⛔ Kill winemenubuilder. Left enabled it mirrors the prefix's Start Menu

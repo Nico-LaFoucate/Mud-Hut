@@ -15,6 +15,7 @@
 mod output;
 mod busy;
 mod catalog;
+mod cinema4d;
 mod clock;
 mod doctor;
 mod download;
@@ -187,8 +188,12 @@ enum Cmd {
     /// settings, presets and plug-ins stay. Then `neutron prefix provision` removes its menu entry.
     /// Refuses (exit 3) while any Adobe app runs in the prefix. A copy without Adobe's records
     /// (copied from Windows) cannot be removed this way and is left in place.
+    ///
+    /// `mudhut remove cinema-4d` removes Cinema 4D, which After Effects installs as an add-on:
+    /// Maxon Cinema 4D with Maxon's own uninstaller, then the add-on from After Effects with
+    /// Adobe's, so updates do not bring it back. After Effects stays.
     Remove {
-        /// App id (e.g. mediaencoder). See `mudhut apps`.
+        /// App id (e.g. mediaencoder; `mudhut apps`), or `cinema-4d`.
         app: String,
         #[arg(long)]
         prefix: PathBuf,
@@ -277,6 +282,12 @@ struct InstallArgs {
     #[arg(long)]
     speech_packs: bool,
 
+    /// After Effects: also install Cinema 4D (Adobe's "Cinema 4D by Maxon" add-on, which installs
+    /// Maxon Cinema 4D; about 1.8 GB). Off by default, as in Creative Cloud, which installs it only
+    /// when you tick it. Needed only for the Cineware effect and Cinema 4D layers.
+    #[arg(long = "cinema-4d")]
+    cinema_4d: bool,
+
     /// `--method download`/`offline`: the language to install the app in (e.g. `de_DE`). Default:
     /// the desktop's language when Adobe offers the app in it (the closest region otherwise),
     /// else en_US, as Creative Cloud does on Windows.
@@ -321,12 +332,13 @@ fn main() -> ExitCode {
     let result = match cli.cmd {
         Cmd::Doctor { prefix } => doctor::run(&em, prefix.as_deref()),
         Cmd::Apps { source } => catalog::cmd_apps(&em, source.as_deref()),
-        Cmd::Install(a) => ensure_prefix_dir(&a.prefix, a.dry_run).and_then(|()| match a.method {
+        Cmd::Install(a) => cinema_4d_applies(&a).and_then(|()| ensure_prefix_dir(&a.prefix, a.dry_run)).and_then(|()| match a.method {
             // download has its own decrypt-install engine (HDPIM), not copy-staging.
             Method::Download => {
                 let opts = feed::PlanOpts {
                     major: a.version,
                     speech_packs: a.speech_packs,
+                    with_modules: with_modules(&a),
                     allow_unverified: a.allow_unverified,
                     remove_previous: a.remove_previous,
                     language: a.lang.clone(),
@@ -341,7 +353,7 @@ fn main() -> ExitCode {
             // offline: packages are encrypted -> the same HDPIM engine as download,
             // but resolved fully locally from the staged package (no network).
             Method::Offline => {
-                offline::install(&em, a.app.as_deref(), a.source.as_deref(), &a.prefix, a.dry_run, a.lang.as_deref())
+                offline::install(&em, a.app.as_deref(), a.source.as_deref(), &a.prefix, a.dry_run, a.lang.as_deref(), &with_modules(&a))
             }
         }),
         Cmd::Ledger => ledger::cmd_ledger(&em),
@@ -357,6 +369,7 @@ fn main() -> ExitCode {
         }
         Cmd::Accc => download::prefetch_accc(&em),
         Cmd::Repair { prefix } => update::cmd_repair(&em, &prefix),
+        Cmd::Remove { app, prefix, version: None, dry_run } if cinema4d::is_cinema_4d(&app) => cinema4d::cmd_remove(&em, &prefix, dry_run),
         Cmd::Remove { app, prefix, version, dry_run } => remove::cmd_remove(&em, &app, &prefix, version.as_deref(), dry_run),
         Cmd::Download { app, lang, dest, core_only, only, allow_unverified } => {
             feed::cmd_download(&em, &app, &lang, dest.as_deref(), core_only, only.as_deref(), allow_unverified)
@@ -382,6 +395,29 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// The modules the user asked for beyond the default set (`--cinema-4d`).
+fn with_modules(a: &InstallArgs) -> Vec<String> {
+    if a.cinema_4d {
+        vec![feed::CINEMA_4D_MODULE.to_string()]
+    } else {
+        vec![]
+    }
+}
+
+/// `--cinema-4d` is an After Effects add-on: refuse it for another app (or a Windows copy, which
+/// copies whatever the Windows install has) instead of ignoring it silently.
+fn cinema_4d_applies(a: &InstallArgs) -> anyhow::Result<()> {
+    if !a.cinema_4d {
+        return Ok(());
+    }
+    let ae = a.app.as_deref().and_then(catalog::find).is_some_and(|c| c.sap == "AEFT");
+    if !ae || matches!(a.method, Method::Windows) {
+        anyhow::bail!("--cinema-4d is an After Effects add-on for `--method download` or `--method offline` \
+                       (e.g. `mudhut install aftereffects --method download --cinema-4d --prefix ...`)");
+    }
+    Ok(())
 }
 
 /// Make sure the install target exists before ANY method runs.
@@ -420,6 +456,29 @@ mod tests {
         match Cli::try_parse_from(args).expect("parses").cmd {
             Cmd::Download { allow_unverified, .. } => allow_unverified,
             _ => panic!("not the download command"),
+        }
+    }
+
+    #[test]
+    fn cinema_4d_is_an_after_effects_download_or_offline_flag() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").cmd {
+            Cmd::Install(a) => a,
+            _ => panic!("not install"),
+        };
+        let a = parse(&["mudhut", "install", "aftereffects", "--method", "download", "--prefix", "/p", "--cinema-4d"]);
+        assert!(a.cinema_4d && cinema_4d_applies(&a).is_ok());
+        assert_eq!(with_modules(&a), vec!["AEFT-maxon"]);
+        let off = parse(&["mudhut", "install", "aftereffects", "--method", "download", "--prefix", "/p"]);
+        assert!(with_modules(&off).is_empty(), "off by default");
+        assert!(cinema_4d_applies(&parse(&["mudhut", "install", "photoshop", "--method", "download", "--prefix", "/p", "--cinema-4d"])).is_err());
+        assert!(cinema_4d_applies(&parse(&["mudhut", "install", "aftereffects", "--method", "windows", "--prefix", "/p", "--cinema-4d"])).is_err());
+    }
+
+    #[test]
+    fn remove_takes_cinema_4d() {
+        match Cli::try_parse_from(["mudhut", "remove", "cinema-4d", "--prefix", "/p", "--dry-run"]).expect("parses").cmd {
+            Cmd::Remove { app, version: None, dry_run: true, .. } => assert!(cinema4d::is_cinema_4d(&app)),
+            _ => panic!("not remove"),
         }
     }
 
