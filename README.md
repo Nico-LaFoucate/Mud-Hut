@@ -52,6 +52,7 @@ mudhut update --prefix <dir> <app>... | --all       # update in place within the
 mudhut rollback --prefix <dir> [--app <app>]        # put back the version an update replaced
 mudhut snapshots --prefix <dir>                     # list the rollback copies kept in a prefix
 mudhut remove <app> --prefix <dir> [--version <year>]   # remove an app with Adobe's own uninstaller; your settings stay [--dry-run]
+mudhut remove cinema-4d --prefix <dir>              # remove Cinema 4D, which After Effects installs as an add-on; After Effects stays [--dry-run]
 
 # A new yearly version beside the old one (optionally removing the old one afterwards):
 mudhut install <app> --method download --prefix <dir> --version <major> [--remove-previous]
@@ -59,6 +60,13 @@ mudhut install <app> --method download --prefix <dir> --version <major> [--remov
 
 Premiere Pro and Media Encoder installs leave out the speech-to-text language packs (about
 14.5 GB), as Creative Cloud does; `--speech-packs` adds them.
+
+After Effects installs leave out Cinema 4D (Adobe's "Cinema 4D by Maxon" add-on, about 1.8 GB),
+as Creative Cloud does unless you tick it; `--cinema-4d` adds it. Only the Cineware effect and
+Cinema 4D layers need it. Mud Hut 0.3.14 and earlier installed it with every After Effects; an
+update keeps it where it is installed. `mudhut remove cinema-4d --prefix <dir>` takes it out: Maxon's
+own uninstaller removes Maxon Cinema 4D (run it from your desktop session; it needs a display), then
+Adobe's uninstaller removes the add-on from After Effects, so updates do not bring it back.
 
 ## Ingestion methods
 
