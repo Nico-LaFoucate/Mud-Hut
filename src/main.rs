@@ -369,7 +369,11 @@ fn main() -> ExitCode {
         }
         Cmd::Accc => download::prefetch_accc(&em),
         Cmd::Repair { prefix } => update::cmd_repair(&em, &prefix),
-        Cmd::Remove { app, prefix, version: None, dry_run } if cinema4d::is_cinema_4d(&app) => cinema4d::cmd_remove(&em, &prefix, dry_run),
+        Cmd::Remove { app, prefix, version, dry_run } if cinema4d::is_cinema_4d(&app) => match version {
+            // Every Cinema 4D in the prefix goes, with the add-on of every After Effects that has it.
+            Some(_) => Err(anyhow::anyhow!("`mudhut remove cinema-4d` takes no --version: it removes Cinema 4D from every After Effects in the prefix. Nothing was changed.")),
+            None => cinema4d::cmd_remove(&em, &prefix, dry_run),
+        },
         Cmd::Remove { app, prefix, version, dry_run } => remove::cmd_remove(&em, &app, &prefix, version.as_deref(), dry_run),
         Cmd::Download { app, lang, dest, core_only, only, allow_unverified } => {
             feed::cmd_download(&em, &app, &lang, dest.as_deref(), core_only, only.as_deref(), allow_unverified)
