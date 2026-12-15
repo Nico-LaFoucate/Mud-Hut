@@ -470,4 +470,33 @@ mod tests {
         assert!(!runtime_at_least("11.10-61", "11.10-128"));
         assert!(runtime_at_least("11.11-1", "11.10-130"));
     }
+
+    /// Neutron Discussion #68: an After Effects that already has Cinema 4D keeps it through an update. The record
+    /// HDPIM writes for an install with every module names AEFT-maxon; the update plan must download its package.
+    #[test]
+    fn an_update_of_a_recorded_after_effects_with_cinema_4d_keeps_it() {
+        let m: crate::feed::Manifest = serde_json::from_str(r#"{
+          "Name":"After Effects","SAPCode":"AEFT","ProductVersion":"26.5.0.89","BaseVersion":"26.0",
+          "Packages":{"Package":[
+            {"Type":"core","PackageName":"AdobeAfterEffects26AllTrial","DownloadSize":3000,"Path":"/a/core.zip","PackageVersion":"26.5.0.89"},
+            {"Type":"non-core","PackageName":"AdobeAfterEffects26AllTrial-ObjectMask","DownloadSize":600,"Path":"/a/om.zip","PackageVersion":"26.5.0.89"},
+            {"Type":"non-core","PackageName":"AdobeAfterEffects26AllTrial_maxon","DownloadSize":517,"Path":"/a/maxon.zip","PackageVersion":"26.5.0.89"}
+          ]},
+          "Modules":{"Module":[
+            {"Id":"AEFT-ObjectMask","DeploymentType":"Deferred","ReferencePackages":{"ReferencePackage":["AdobeAfterEffects26AllTrial-ObjectMask"]}},
+            {"Id":"AEFT-maxon","DeploymentType":"Deferred","RequiresUserConsent":true,"ReferencePackages":{"ReferencePackage":["AdobeAfterEffects26AllTrial_maxon"]}}
+          ]}
+        }"#).unwrap();
+        let build = crate::feed::Build { app_id: "aftereffects".into(), sap: "AEFT".into(), feed_version: "26.5".into(),
+            product_version: "26.5.0.89".into(), platform: "win64".into(), build_guid: "g".into(), verified: None, newest: None };
+        let mut ae = adopt_app(None, "26.3");
+        (ae.id, ae.sap, ae.managed_by) = ("aftereffects".into(), "AEFT".into(), Managed::Hdpim);
+        let names = |ae: &InstalledApp| -> Vec<String> {
+            crate::feed::plan_with(&build, &m, "en_US", &update_plan_opts(ae)).packages.into_iter().map(|p| p.name).collect()
+        };
+        ae.modules = vec!["AEFT-ObjectMask".into(), crate::feed::CINEMA_4D_MODULE.into()];
+        assert!(names(&ae).iter().any(|n| n == "AdobeAfterEffects26AllTrial_maxon"), "{:?}", names(&ae));
+        ae.modules = vec!["AEFT-ObjectMask".into()];   // after `mudhut remove cinema-4d`
+        assert!(!names(&ae).iter().any(|n| n.ends_with("_maxon")), "{:?}", names(&ae));
+    }
 }
