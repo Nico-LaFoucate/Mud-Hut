@@ -16,6 +16,8 @@
 //! - `update.log`: every event of the last update, one JSON object per line.
 //! - `logs/`: HDPIM's own logs from updates. `snapshots/`: rollback snapshots.
 //! - `replaced/<time>/`: the files a copy from Windows replaced (`crate::stage::Aside`).
+//!   `copied/`: which files such a copy put into an app folder. `kept/<id>/`: the files of the
+//!   replaced version a rollback did not put back (`crate::snapshot`).
 //!
 //! Inside the prefix on purpose: per prefix by construction (the lesson of 2026-09-18, every
 //! per-app identifier must be per prefix), it moves and is deleted with the prefix, and it sits

@@ -70,7 +70,8 @@ pub struct Meta {
     /// "reflink" | "copy".
     pub mode: String,
     /// "creating" | "pre-update" | "committed" | "rolled-back" | "rollback-failed" (a restore began
-    /// and did not reach its end) | "app-removed" (its app was uninstalled since).
+    /// and did not reach its end) | "app-removed" (its app was uninstalled since, or copied in anew
+    /// over a half-finished update).
     pub state: String,
     pub mudhut: String,
     pub entries: Vec<Entry>,
@@ -123,10 +124,11 @@ pub fn root(prefix: &Path) -> PathBuf {
     crate::state::dir(prefix).join("snapshots")
 }
 
-/// The snapshot tree spells `drive_c` as `C`, so nothing that looks for prefixes (a folder
-/// holding `drive_c`) can mistake a snapshot for one.
-fn stored(rel: &str) -> String {
-    rel.strip_prefix("drive_c").map(|r| format!("C{r}")).unwrap_or_else(|| rel.to_string())
+/// Everything Mud Hut keeps in `.mudhut` spells `drive_c` as `C`, so nothing that looks for prefixes
+/// (a folder holding `drive_c`) can mistake a snapshot, or the files set aside, for one.
+pub fn stored(rel: impl AsRef<Path>) -> PathBuf {
+    let rel = rel.as_ref();
+    rel.strip_prefix("drive_c").map(|r| Path::new("C").join(r)).unwrap_or_else(|_| rel.to_path_buf())
 }
 
 fn meta_path(dir: &Path) -> PathBuf {
@@ -840,7 +842,7 @@ pub fn keep_current_sections(saved: &[u8], current: &[u8], prefix: &[u8]) -> Vec
 }
 
 /// `path`, or `path-2`, `path-3`... when something is there already.
-fn free_name(path: &Path) -> PathBuf {
+pub fn free_name(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
     let mut n = 1;
     while fs::symlink_metadata(&p).is_ok() {
@@ -964,6 +966,20 @@ fn app_gone(prefix: &Path, meta: &Meta) -> bool {
 pub fn retire(prefix: &Path, product: &Product) {
     for (dir, mut m) in list(prefix) {
         if is_own(&m, product) && (m.state == "committed" || m.unfinished()) {
+            m.state = "app-removed".into();
+            let _ = write_meta(&dir, &m);
+        }
+    }
+}
+
+/// A complete copy of the app was put into its folder `app` (from Windows): an update of it that was
+/// cut off and could not be undone is over. Its copy would otherwise be put back over the new one as
+/// soon as nothing else stands in the way.
+pub fn replaced(prefix: &Path, app: &Path) {
+    let Ok(rel) = app.strip_prefix(prefix) else { return };
+    let rel = rel.to_string_lossy();
+    for (dir, mut m) in list(prefix) {
+        if m.unfinished() && m.entries.iter().any(|e| is_program_tree(e) && eq_ci(&e.rel, &rel)) {
             m.state = "app-removed".into();
             let _ = write_meta(&dir, &m);
         }

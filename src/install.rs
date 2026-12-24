@@ -211,6 +211,9 @@ fn stage_items(em: &Emitter, prefix: &Path, acq: &Acquisition, aside: &mut crate
             bail!("{} is not complete in the prefix: {} is missing from {}", a.app.name, a.app.exe, dir.display());
         }
     }
+    for a in &acq.apps {
+        crate::snapshot::replaced(prefix, &crate::stage::dest(prefix, a.dir.strip_prefix(&acq.base).unwrap_or(&a.dir)));
+    }
     if had_record {
         for a in &acq.apps {
             if let Err(e) = crate::stage::record_app(prefix, &acq.base, a, aside) {

@@ -62,7 +62,7 @@ impl Present {
 }
 
 /// Files taken out of the way, kept in `<prefix>/.mudhut/replaced/<time>/` under their path in the
-/// prefix. The folder exists only once something is in it.
+/// prefix (with `C` for `drive_c`, see [`crate::snapshot::stored`]). The folder exists only once something is in it.
 pub struct Aside {
     prefix: PathBuf,
     root: Option<PathBuf>,
@@ -78,10 +78,9 @@ impl Aside {
     fn slot(&mut self, path: &Path) -> Result<PathBuf> {
         let root = self.root.get_or_insert_with(|| {
             let all = crate::state::dir(&self.prefix).join("replaced");
-            let stamp = crate::clock::stamp(crate::clock::now_secs());
-            (1..).map(|n| all.join(if n == 1 { stamp.clone() } else { format!("{stamp}-{n}") })).find(|p| !p.exists()).unwrap()
+            crate::snapshot::free_name(&all.join(crate::clock::stamp(crate::clock::now_secs())))
         });
-        let to = root.join(path.strip_prefix(&self.prefix).unwrap_or(path));
+        let to = root.join(crate::snapshot::stored(path.strip_prefix(&self.prefix).unwrap_or(path)));
         let parent = to.parent().unwrap_or(root);
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         Ok(to)
@@ -419,7 +418,7 @@ mod tests {
         v
     }
 
-    /// Every file under `.mudhut/replaced`, by its path in the prefix.
+    /// Every file under `.mudhut/replaced`, by its path in the prefix (`C` for `drive_c`).
     fn kept(prefix: &Path) -> Vec<(String, String)> {
         let all = crate::state::dir(prefix).join("replaced");
         let mut v: Vec<(String, String)> = WalkDir::new(&all)
@@ -482,7 +481,7 @@ mod tests {
         assert_eq!(builds(&prefix), ["AUDT ?", "PHSP 27.11.0.26", "PPRO 26.1.0.1"]);
         assert_eq!(kept(&prefix).len(), 1);
         let all = crate::state::dir(&prefix).join("replaced");
-        let saved = all.join(&names(&all)[0]).join("drive_c").join(DB);
+        let saved = all.join(&names(&all)[0]).join("C").join(DB);
         assert!(fs::read(saved).unwrap() == first, "the record from before the copy");
         let _ = fs::remove_dir_all(&r);
     }
@@ -555,7 +554,7 @@ mod tests {
         for f in ["Photoshop.exe", "a.dll", "b.dll"] {
             assert_eq!(fs::read(there.join(f)).unwrap(), fs::read(new.join(app).join(f)).unwrap());
         }
-        assert_eq!(kept(&prefix), [(format!("drive_c/{app}/Required/gone.dll"), "gone".to_string())]);
+        assert_eq!(kept(&prefix), [(format!("C/{app}/Required/gone.dll"), "gone".to_string())]);
         let _ = fs::remove_dir_all(&r);
     }
 
@@ -576,7 +575,7 @@ mod tests {
         place(&from, &to, Some(&mut aside)).unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "new2");
         assert!(aside.note().is_some());
-        assert_eq!(kept(&r), [("drive_c/a.dll".to_string(), "old1".to_string())]);
+        assert_eq!(kept(&r), [("C/a.dll".to_string(), "old1".to_string())]);
         let _ = fs::remove_dir_all(&r);
     }
 
@@ -594,7 +593,7 @@ mod tests {
         assert_eq!(fs::read_to_string(there.join("photoshop.exe")).unwrap(), "MZ 27.9");
         assert_eq!(fs::read_to_string(there.join("big.bin")).unwrap(), "0123456789", "a cut-off copy is finished");
         assert_eq!(fs::read_to_string(there.join("Plug-ins/mine.8bf")).unwrap(), "mine");
-        assert_eq!(kept(&prefix), [(format!("drive_c/{app}/photoshop.exe"), "MZ 27.8".to_string())]);
+        assert_eq!(kept(&prefix), [(format!("C/{app}/photoshop.exe"), "MZ 27.8".to_string())]);
 
         // From now on the folder is listed, also the files that were the same but had another time.
         put(&src.join(app), &[("same.txt", "same")]);
@@ -658,6 +657,52 @@ mod tests {
         let em = crate::output::Emitter::new(true);
         let acq = crate::windows::acquire(Some(source), Some("photoshop"), false).unwrap();
         crate::install::stage(&em, prefix, &acq).unwrap();
+    }
+
+    // An update of Premiere, then Photoshop copied from Windows: they share Adobe's record.
+    #[test]
+    fn a_rollback_is_refused_after_another_app_was_copied_from_windows() {
+        let r = root("rollback");
+        let (src, prefix) = (r.join("c"), r.join("prefix"));
+        put(&src, &[("Program Files/Adobe/Adobe Photoshop 2026/Photoshop.exe", "MZ")]);
+        crate::hdpimdb::tests::make_db(&src.join(DB), &[record("PHSP", "27.11", PS_NEW)]);
+        put(&prefix, &[("drive_c/Program Files/Adobe/Adobe Premiere Pro 2026/Adobe Premiere Pro.exe", "MZ")]);
+        crate::hdpimdb::tests::make_db(&prefix.join("drive_c").join(DB), &[record("PPRO", "26.3", PR)]);
+        let scope = crate::snapshot::scope(&prefix, "drive_c/Program Files/Adobe/Adobe Premiere Pro 2026", None, &[]);
+        let (dir, mut meta) = crate::snapshot::create(&prefix, "premiere", "PPRO", Some("26.1.0.1"), Some("26.3.0.93"), scope).unwrap();
+        crate::snapshot::commit(&prefix, &dir, &mut meta).unwrap();
+        crate::snapshot::check_unchanged(&prefix, &dir, &meta).unwrap();
+        stage_photoshop(&src, &prefix);
+        let e = crate::snapshot::check_unchanged(&prefix, &dir, &meta).unwrap_err().to_string();
+        assert!(e.contains("Photoshop 27.11 was installed"), "{e}");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // The update could not be undone because another app changed since; the user was told to install
+    // the app again, and did, from Windows.
+    #[test]
+    fn a_cut_off_update_is_not_undone_over_a_new_copy_of_the_app() {
+        let r = root("cutoff");
+        let (src, prefix) = (r.join("c"), r.join("prefix"));
+        let app = "drive_c/Program Files/Adobe/Adobe Photoshop 2026";
+        put(&src, &[("Program Files/Adobe/Adobe Photoshop 2026/Photoshop.exe", "MZ windows")]);
+        put(&prefix, &[(&format!("{app}/Photoshop.exe"), "MZ before")]);
+        let db = prefix.join("drive_c").join(DB);
+        crate::hdpimdb::tests::make_db(&db, &[record("PHSP", "27.8", PS_OLD)]);
+        let scope = crate::snapshot::scope(&prefix, app, None, &[]);
+        crate::snapshot::create(&prefix, "photoshop", "PHSP", Some("27.8.0.13"), Some("27.11.0.26"), scope).unwrap();
+        put(&prefix, &[(&format!("{app}/Photoshop.exe"), "MZ half")]);
+        crate::hdpimdb::tests::make_db(&db, &[record("PHSP", "27.8", PS_OLD), record("PPRO", "26.3", PR)]);
+        let em = crate::output::Emitter::new(true);
+        let mut lock = crate::state::job_lock(&prefix, "install").unwrap();
+        assert!(!crate::update::finish_cut_off(&em, &prefix, &mut lock).unwrap());
+        stage_photoshop(&src, &prefix);
+        // Premiere is removed: nothing would stand in the way any more.
+        crate::hdpimdb::tests::make_db(&db, &[record("PHSP", "27.8", PS_OLD)]);
+        assert!(!crate::update::finish_cut_off(&em, &prefix, &mut lock).unwrap());
+        assert_eq!(fs::read_to_string(prefix.join(app).join("Photoshop.exe")).unwrap(), "MZ windows");
+        drop(lock);
+        let _ = fs::remove_dir_all(&r);
     }
 
     // A real Windows disk spells it `Windows`; so may every other folder.
