@@ -4,7 +4,7 @@
 //! The `windows` method produces an [`Acquisition`]: a base directory plus the set
 //! of source paths to copy into `<prefix>/drive_c/...`, preserving the Windows
 //! layout. This module owns planning, staging and the handoff to `neutron prefix
-//! provision`. Staging is idempotent (files already present with the same size are
+//! provision`. Staging is idempotent (files already present with the same contents are
 //! skipped) so a re-run repairs a partial install rather than corrupting it.
 //! `download` and `offline` run Adobe's installer engine instead
 //! (`download::hdpim_install_and_provision`) and share only [`provision`].
@@ -180,12 +180,18 @@ pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
                 em.progress("copy", p, &it.rel);
             }
         };
-        let r = if acq.apps.iter().any(|a| a.dir == it.src) {
-            crate::stage::copy(&it.src, &it.dst, &mut tick)
+        let others = if acq.apps.iter().any(|a| a.dir == it.src) {
+            crate::stage::copy_app(prefix, &it.src, &it.dst, &mut aside, &mut tick)
         } else {
-            crate::stage::copy_shared(&it.src, &it.dst, &mut aside, &mut tick)
-        };
-        r.with_context(|| format!("copying {}", it.rel))?;
+            crate::stage::copy_shared(&it.src, &it.dst, &mut aside, &mut tick).map(|()| None)
+        }
+        .with_context(|| format!("copying {}", it.rel))?;
+        if let Some((n, first)) = others {
+            em.note(&format!(
+                "{n} file(s) in {} that are not from this copy were left in place, such as {first}",
+                it.dst.display()
+            ));
+        }
     }
     for a in &acq.apps {
         let dir = crate::stage::dest(prefix, a.dir.strip_prefix(&acq.base).unwrap_or(&a.dir));

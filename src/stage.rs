@@ -7,13 +7,15 @@
 //! The prefix may hold other Adobe apps. What they share with the copied one (Common Files, ProgramData,
 //! fonts, Adobe's install record) is theirs first: see [`copy_shared`] and [`record_app`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use walkdir::WalkDir;
 
 /// Folders Neutron and Mud Hut look up by this exact spelling. A new prefix gets them so, however
 /// the source spells them.
@@ -57,30 +59,6 @@ impl Present {
         }
         self.names.get(&name.to_string_lossy().to_lowercase()).map(|n| self.dir.join(n)).unwrap_or(exact)
     }
-}
-
-/// Copy `src` (a file or a folder) to `dst`. `tick` is told the size of each file once it is there.
-pub fn copy(src: &Path, dst: &Path, tick: &mut dyn FnMut(u64)) -> Result<()> {
-    if src.is_file() {
-        let len = src.metadata()?.len();
-        let already = fs::metadata(dst).map(|m| m.len() == len).unwrap_or(false);
-        if !already {
-            fs::copy(src, dst).with_context(|| format!("copy {}", src.display()))?;
-        }
-        tick(len);
-        return Ok(());
-    }
-    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
-    let present = Present::of(dst);
-    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        // symlinks and other node types are ignored (Adobe Windows trees have none)
-        if ft.is_dir() || ft.is_file() {
-            copy(&entry.path(), &present.target(&entry.file_name()), tick)?;
-        }
-    }
-    Ok(())
 }
 
 /// Files taken out of the way, kept in `<prefix>/.mudhut/replaced/<time>/` under their path in the
@@ -132,12 +110,17 @@ impl Aside {
     }
 }
 
-/// Copy one file so that `dst` is either the old file or the whole new one.
+/// Copy one file, with its modification time, so that `dst` is either the old file or the whole new one.
 fn place(src: &Path, dst: &Path) -> Result<()> {
     let part = dst.with_file_name(".mudhut-part");
     let _ = fs::remove_file(&part);
     fs::copy(src, &part)
-        .and_then(|_| fs::rename(&part, dst))
+        .and_then(|_| {
+            if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
+                let _ = fs::File::open(&part).and_then(|f| f.set_modified(t));
+            }
+            fs::rename(&part, dst)
+        })
         .map_err(|e| {
             let _ = fs::remove_file(&part);
             e
@@ -181,6 +164,112 @@ fn compare(src: &Path, dst: &Path) -> std::io::Result<Contents> {
             return Ok(if have == want { Contents::Same } else { Contents::Cut });
         }
     }
+}
+
+/// Size and modification time (seconds) of a file.
+type Stamp = (u64, i64);
+
+/// The files Mud Hut copied into an app folder, by lowercase path in it: `.mudhut/copied/<folder>.json`.
+/// It tells the files of an earlier copy from the user's own and from files changed since. While a
+/// copy runs it lists both builds, so a run that was cut off is finished by the next one.
+type Listed = BTreeMap<String, Vec<Stamp>>;
+
+fn list_path(prefix: &Path, dst: &Path) -> PathBuf {
+    crate::state::dir(prefix).join("copied").join(format!("{}.json", crate::source::folder_name(dst)))
+}
+
+fn write_list(path: &Path, list: &Listed) -> Result<()> {
+    let part = path.with_extension("json.part");
+    fs::create_dir_all(path.parent().unwrap_or(path))
+        .and_then(|_| fs::write(&part, serde_json::to_vec(list)?))
+        .and_then(|_| fs::rename(&part, path))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+fn stamp(path: &Path) -> std::io::Result<Stamp> {
+    fs::metadata(path).map(|m| (m.len(), m.mtime()))
+}
+
+/// Every file of `src` with its place in `dst` and its key in the list; creates the folders.
+fn pair(src: &Path, dst: &Path, key: &str, out: &mut Vec<(PathBuf, PathBuf, String)>) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    let present = Present::of(dst);
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let to = present.target(&entry.file_name());
+        let key = format!("{key}{}", entry.file_name().to_string_lossy().to_lowercase());
+        // symlinks and other node types are ignored (Adobe Windows trees have none)
+        if ft.is_dir() {
+            pair(&entry.path(), &to, &format!("{key}/"), out)?;
+        } else if ft.is_file() {
+            out.push((entry.path(), to, key));
+        }
+    }
+    Ok(())
+}
+
+/// Copy an app's own folder. Afterwards every file of the source is there with the source's
+/// contents, and no file of an earlier copy that this build does not have. The user's own files
+/// (plug-ins, presets) stay in place. What is replaced goes `aside`, except an unchanged file of an
+/// earlier copy. Returns how many files are there that are not from this copy, with one of them.
+pub fn copy_app(
+    prefix: &Path,
+    src: &Path,
+    dst: &Path,
+    aside: &mut Aside,
+    tick: &mut dyn FnMut(u64),
+) -> Result<Option<(usize, String)>> {
+    let list = list_path(prefix, dst);
+    let before: Listed = fs::read(&list).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut files = Vec::new();
+    pair(src, dst, "", &mut files)?;
+    let mut now = Listed::new();
+    for (from, _, key) in &files {
+        now.entry(key.clone()).or_default().push(stamp(from).with_context(|| format!("reading {}", from.display()))?);
+    }
+    let mut both = before.clone();
+    for (key, stamps) in &now {
+        both.entry(key.clone()).or_default().extend(stamps);
+    }
+    write_list(&list, &both)?;
+
+    for (from, to, key) in &files {
+        let expendable = !to.exists() || match compare(from, to).with_context(|| format!("comparing {}", from.display()))? {
+            Contents::Same => {
+                tick(stamp(from)?.0);
+                continue;
+            }
+            Contents::Cut => true,
+            Contents::Different => before.get(key).is_some_and(|s| stamp(to).is_ok_and(|t| s.contains(&t))),
+        };
+        if !expendable {
+            aside.take(to)?;
+        }
+        place(from, to)?;
+        tick(stamp(from)?.0);
+    }
+
+    let mut others = Vec::new();
+    for entry in WalkDir::new(dst).contents_first(true) {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(dst).unwrap_or(entry.path()).to_string_lossy().to_string();
+        let key = rel.to_lowercase();
+        if entry.file_type().is_dir() {
+            // Only a folder this run emptied: the earlier copy had files in it, this build has none.
+            let inside = format!("{key}/");
+            if !key.is_empty() && before.keys().any(|k| k.starts_with(&inside)) && !now.keys().any(|k| k.starts_with(&inside)) {
+                let _ = fs::remove_dir(entry.path());
+            }
+        } else if before.contains_key(&key) && !now.contains_key(&key) {
+            aside.take(entry.path())?;
+        } else if !now.contains_key(&key) {
+            others.push(rel);
+        }
+    }
+    write_list(&list, &now)?;
+    others.sort();
+    Ok(others.first().cloned().map(|first| (others.len(), first)))
 }
 
 /// Copy a folder Adobe's apps share. A file the prefix does not have is added. A file it has stays,
@@ -322,7 +411,7 @@ mod tests {
     /// Every file under `.mudhut/replaced`, by its path in the prefix.
     fn kept(prefix: &Path) -> Vec<(String, String)> {
         let all = crate::state::dir(prefix).join("replaced");
-        let mut v: Vec<(String, String)> = walkdir::WalkDir::new(&all)
+        let mut v: Vec<(String, String)> = WalkDir::new(&all)
             .into_iter()
             .flatten()
             .filter(|e| e.file_type().is_file())
@@ -382,6 +471,75 @@ mod tests {
         stage_photoshop(&src, &prefix);
         assert_eq!(fs::read_to_string(prefix.join("drive_c").join(list)).unwrap(), "new list");
         assert!(kept(&prefix).iter().any(|(p, t)| p.ends_with("PHSP.pimx") && t == "old list"));
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // Copy, update Photoshop on the Windows PC, copy again.
+    #[test]
+    fn a_second_copy_leaves_exactly_the_new_build_and_the_users_own_files() {
+        let r = root("again");
+        let (old, new, prefix) = (r.join("old"), r.join("new"), r.join("prefix"));
+        let app = "Program Files/Adobe/Adobe Photoshop 2026";
+        put(&old.join(app), &[
+            ("Photoshop.exe", "MZ 27.8"), ("a.dll", "old1"), ("Required/gone.dll", "gone"), ("Presets/set.xml", "set1"), ("same.txt", "same"),
+        ]);
+        put(&new.join(app), &[("Photoshop.exe", "MZ 27.9"), ("a.dll", "new2"), ("Presets/set.xml", "set2"), ("same.txt", "same")]);
+        stage_photoshop(&old, &prefix);
+        assert!(kept(&prefix).is_empty());
+        let there = prefix.join("drive_c").join(app);
+        put(&there, &[("Plug-ins/mine.8bf", "mine"), ("Presets/set.xml", "edited by the user")]);
+        stage_photoshop(&new, &prefix);
+
+        let text = |rel: &str| fs::read_to_string(there.join(rel)).unwrap();
+        assert_eq!((text("Photoshop.exe").as_str(), text("a.dll").as_str()), ("MZ 27.9", "new2"));
+        assert_eq!(text("Presets/set.xml"), "set2");
+        assert_eq!(names(&there), ["Photoshop.exe", "Plug-ins", "Presets", "a.dll", "same.txt"], "no file of the old build only");
+        assert_eq!(text("Plug-ins/mine.8bf"), "mine");
+        let k: Vec<(String, String)> = kept(&prefix).into_iter().map(|(p, t)| (p.rsplit('/').next().unwrap().to_string(), t)).collect();
+        assert_eq!(k, [("set.xml".into(), "edited by the user".into()), ("gone.dll".to_string(), "gone".to_string())]);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn a_second_copy_that_stopped_is_finished_by_the_next() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = root("stopped");
+        let (old, new, prefix) = (r.join("old"), r.join("new"), r.join("prefix"));
+        let app = "Program Files/Adobe/Adobe Photoshop 2026";
+        put(&old.join(app), &[("Photoshop.exe", "MZ 27.8"), ("a.dll", "old1"), ("b.dll", "old1"), ("Required/gone.dll", "gone")]);
+        put(&new.join(app), &[("Photoshop.exe", "MZ 27.9"), ("a.dll", "new2"), ("b.dll", "new2")]);
+        stage_photoshop(&old, &prefix);
+        let unreadable = new.join(app).join("b.dll");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0)).unwrap();
+        let em = crate::output::Emitter::new(true);
+        let acq = crate::windows::acquire(Some(&new), Some("photoshop"), false).unwrap();
+        assert!(crate::install::stage(&em, &prefix, &acq).is_err());
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+        stage_photoshop(&new, &prefix);
+        let there = prefix.join("drive_c").join(app);
+        assert_eq!(names(&there), ["Photoshop.exe", "a.dll", "b.dll"]);
+        for f in ["Photoshop.exe", "a.dll", "b.dll"] {
+            assert_eq!(fs::read(there.join(f)).unwrap(), fs::read(new.join(app).join(f)).unwrap());
+        }
+        assert_eq!(kept(&prefix), [(format!("drive_c/{app}/Required/gone.dll"), "gone".to_string())]);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // A folder Mud Hut has no list for: an older Mud Hut's copy, or Adobe's own installer.
+    #[test]
+    fn a_copy_over_an_unlisted_folder_keeps_what_it_replaces() {
+        let r = root("unlisted");
+        let (src, prefix) = (r.join("c"), r.join("prefix"));
+        let app = "Program Files/Adobe/Adobe Photoshop 2026";
+        put(&src.join(app), &[("Photoshop.exe", "MZ 27.9"), ("big.bin", "0123456789")]);
+        let there = prefix.join("drive_c").join(app);
+        put(&there, &[("photoshop.exe", "MZ 27.8"), ("big.bin", "0123"), ("Plug-ins/mine.8bf", "mine")]);
+        stage_photoshop(&src, &prefix);
+        assert_eq!(names(&there), ["Plug-ins", "big.bin", "photoshop.exe"]);
+        assert_eq!(fs::read_to_string(there.join("photoshop.exe")).unwrap(), "MZ 27.9");
+        assert_eq!(fs::read_to_string(there.join("big.bin")).unwrap(), "0123456789", "a cut-off copy is finished");
+        assert_eq!(fs::read_to_string(there.join("Plug-ins/mine.8bf")).unwrap(), "mine");
+        assert_eq!(kept(&prefix), [(format!("drive_c/{app}/photoshop.exe"), "MZ 27.8".to_string())]);
         let _ = fs::remove_dir_all(&r);
     }
 
