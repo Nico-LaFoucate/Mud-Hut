@@ -509,14 +509,18 @@ pub(crate) fn stamped_wine(prefix: &Path) -> Option<PathBuf> {
     crate::hdpim::runtime_for_prefix(&home, prefix)
 }
 
-fn auto_rollback(em: &Emitter, prefix: &Path, dir: &Path, meta: &mut crate::snapshot::Meta, wait: Duration) -> Result<Vec<String>> {
-    em.progress("rollback", 10, "putting the previous version back");
-    // What Adobe's installer had started (Microsoft's setups, a plug-in's own installer) can
-    // outlive it for a moment. No app can be open: the prefix is held.
+/// What Adobe's installer had started (Microsoft's setups, a plug-in's own installer) can outlive it
+/// for a moment: give it up to `wait` to end. No app can be open: the prefix is held.
+fn wait_for_leftovers(prefix: &Path, wait: Duration) {
     let deadline = std::time::Instant::now() + wait;
     while crate::busy::scan(prefix).blocking() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+fn auto_rollback(em: &Emitter, prefix: &Path, dir: &Path, meta: &mut crate::snapshot::Meta, wait: Duration) -> Result<Vec<String>> {
+    em.progress("rollback", 10, "putting the previous version back");
+    wait_for_leftovers(prefix, wait);
     // Not quiesce's own words: they say that nothing was changed.
     quiesce(em, prefix).map_err(|_| {
         let b = crate::busy::scan(prefix);
@@ -564,7 +568,15 @@ pub(crate) fn finish_cut_off(em: &Emitter, prefix: &Path, lock: &mut state::Lock
                         ("rolled_back", "An update that stopped before it finished was undone.".to_string())
                     }
                     Err(e) if crate::failure::find(&e).is_some_and(|f| f.code == "snapshot-linked") => ("incomplete", stays("the earlier version cannot be put back, because its folder is a link".into())),
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        return Err(Failure::new(
+                            "rollback-failed",
+                            EX_ROLLBACK_FAILED,
+                            format!("The last update of {name} stopped before it finished, and putting the earlier version back failed ({e:#}). \
+                                     The copy is kept in {}; the next try goes on from here.", dir.display()),
+                        )
+                        .into())
+                    }
                 }
             }
         };
@@ -794,9 +806,21 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         Some(crate::hdpim::discover(&crate::download::repo_tools_dir()?, crate::download::accc_packages_dir(em)?, Some(prefix))?)
     };
     let mut changed_any = false;
+    // An app whose earlier version could not be put back: updating another one now would change the
+    // record they share, and that copy could never be put back.
+    let mut unsettled: Option<String> = None;
     for j in &ready {
         let cfg = cfg.as_ref().expect("discovered");
         em.set_app(Some(&j.app.id));
+        if let Some(first) = &unsettled {
+            let e = Failure::new(
+                "rollback-pending",
+                EX_FAIL,
+                format!("{} was not updated, because the earlier version of {first} has to be put back first. Run the update again.", j.app.name),
+            );
+            push(em, &mut outcomes, fail_outcome(&j.app.id, j.from.clone(), Some(j.target.product_version.clone()), &e.into()));
+            continue;
+        }
         set_progress(prefix, &mut st, "snapshot");
         if let Err(e) = quiesce(em, prefix) {
             push(em, &mut outcomes, fail_outcome(&j.app.id, j.from.clone(), Some(j.target.product_version.clone()), &e));
@@ -867,6 +891,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
                             oc.message = format!("The update didn't finish, so the previous version ({}) was put back. {reason}", j.from.as_deref().map(crate::version::label).unwrap_or_default());
                         }
                         Err(re) => {
+                            unsettled = Some(j.app.name.clone());
                             let what = if m.state == "pre-update" { "the previous version could not be put back yet" } else { "putting the previous version back failed too" };
                             oc.message = format!("The update didn't finish, and {what} ({re:#}). The copy is kept in {}; running the update again puts it back first. {reason}", d.display());
                         }
@@ -1000,6 +1025,7 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
     if busy.blocking() {
         return Err(busy_failure(&busy, "Rolling back"));
     }
+    crate::snapshot::note_cut_off(prefix);
     let Some((dir, mut meta)) = crate::snapshot::pick(prefix, app, snapshot) else {
         return Err(Failure::new(
             "no-snapshot",
@@ -1014,7 +1040,6 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
     };
     crate::snapshot::check_order(prefix, &meta)?;
     crate::snapshot::check_unchanged(prefix, &dir, &meta)?;
-    crate::snapshot::note_cut_off(prefix);
     let log = state::log_path(prefix);
     let _ = em.attach_log(&log);
     em.set_app(Some(&meta.app));
@@ -1038,6 +1063,10 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
         Err(e) => {
             st.in_progress = None;
             let _ = state::write_state(prefix, &st);
+            // Nothing was moved, and another try would not help.
+            if crate::failure::find(&e).is_some_and(|f| f.code == "snapshot-linked") {
+                return Err(e);
+            }
             return Err(Failure::new("rollback-failed", EX_ROLLBACK_FAILED, format!("Putting the previous version back failed ({e:#}). The copy is kept in {}; run the rollback again to finish it.", dir.display())).into());
         }
     };
@@ -1238,6 +1267,24 @@ mod tests {
         assert!(e.contains("Cinema 4D Installer.exe") && !e.contains("Nothing was changed"), "{e}");
         assert_eq!(meta.state, "pre-update", "nothing was put back, so nothing failed");
         assert!(crate::snapshot::pick(&p, Some("aftereffects"), None).is_some());
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_leftover_installer_that_ends_is_waited_for() {
+        use std::os::unix::process::CommandExt;
+        let p = temp_prefix("leftover-ends");
+        let mut left = std::process::Command::new("sleep").arg0("C:\\x\\vc_redist.exe").arg("1").env("WINEPREFIX", &p).spawn().unwrap();
+        let at = std::time::Instant::now();
+        // Reaped as soon as it ends, as its own parent would do.
+        let reaper = std::thread::spawn(move || left.wait());
+        while !crate::busy::scan(&p).blocking() && at.elapsed() < Duration::from_millis(900) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_for_leftovers(&p, Duration::from_secs(60));
+        assert!(!crate::busy::scan(&p).any, "it was waited for");
+        assert!(at.elapsed() < Duration::from_secs(30), "and no longer than it took");
+        let _ = reaper.join();
         let _ = std::fs::remove_dir_all(&p);
     }
 }
