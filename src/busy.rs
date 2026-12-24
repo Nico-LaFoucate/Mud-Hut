@@ -92,7 +92,7 @@ impl Busy {
     }
 }
 
-fn same_prefix(value: &[u8], literal: &str, canon: Option<&Path>) -> bool {
+pub(crate) fn same_prefix(value: &[u8], literal: &str, canon: Option<&Path>) -> bool {
     let Ok(v) = std::str::from_utf8(value) else { return false };
     let v = v.trim_end_matches('/');
     if v == literal {

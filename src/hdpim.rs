@@ -410,6 +410,21 @@ fn hosts_in_prefix(prefix: &Path) -> Vec<(i32, i32)> {
     out
 }
 
+/// Whether a Mud Hut command line (/proc/<pid>/cmdline, NUL-separated) is an install into `prefix`.
+/// Its `--prefix` is compared whole (busy.rs's rule): as a substring, an install into "Adobe 2"
+/// also matched "Adobe", and undid an update there. A relative one is relative to that process's
+/// folder, not ours, so it is left to the job lock.
+fn is_install_into(cmdline: &[u8], prefix: &Path) -> bool {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    let literal = prefix.to_string_lossy().trim_end_matches('/').to_string();
+    let canon = std::fs::canonicalize(prefix).ok();
+    args.contains(&b"install".as_slice())
+        && args.iter().enumerate().any(|(i, a)| {
+            let value = if *a == b"--prefix" { args.get(i + 1).copied() } else { a.strip_prefix(b"--prefix=") };
+            value.is_some_and(|v| v.starts_with(b"/") && crate::busy::same_prefix(v, &literal, canon.as_deref()))
+        })
+}
+
 /// Refuse to start a second decrypt into a prefix, and clear orphaned ones.
 ///
 /// If the host's owner is a live mudhut, another install is genuinely in flight
@@ -428,7 +443,6 @@ fn clear_orphan_hosts(em: &Emitter, prefix: &Path) -> Result<()> {
     // ⛔ Skip our OWN pid: a cmdline match for the prefix necessarily matches this
     // very process.
     let me = std::process::id() as i32;
-    let want = format!("--prefix{}{}", '\0', prefix.display());
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten() {
             let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
@@ -444,8 +458,7 @@ fn clear_orphan_hosts(em: &Emitter, prefix: &Path) -> Result<()> {
                 continue;
             }
             let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
-            let cmd = String::from_utf8_lossy(&raw);
-            if cmd.contains("install") && cmd.contains(&want) {
+            if is_install_into(&raw, prefix) {
                 bail!(
                     "another Mud Hut install (pid {pid}) is already working on this prefix.\n\
                      Two installs into one prefix deadlock each other — each waits for \
@@ -1286,6 +1299,20 @@ mod tests {
         assert!(m.contains("already installed") && !m.contains("will not install"), "{m}");
         assert!(workflow_error_meaning(107, Op::Update).contains("Application.json"));
         assert!(workflow_error_meaning(999, Op::Install).contains("999"));
+    }
+
+    #[test]
+    fn another_install_is_matched_by_its_whole_prefix() {
+        let p = Path::new("/x/Adobe");
+        for other in ["mudhut\0install\0photoshop\0--prefix\0/x/Adobe 2\0", "mudhut\0install\0photoshop\0--prefix\0/x/Adobe2\0",
+                      "mudhut\0install\0photoshop\0--prefix=/x/Adobe 2\0", "mudhut\0install\0photoshop\0--prefix\0/x/Adobe/inner\0",
+                      "mudhut\0check-updates\0--prefix\0/x/Adobe\0", "mudhut\0install\0photoshop\0--source\0/x/Adobe\0--prefix\0/x/P\0"] {
+            assert!(!is_install_into(other.as_bytes(), p), "{other:?}");
+        }
+        for same in ["mudhut\0--json\0install\0photoshop\0--prefix\0/x/Adobe\0--dry-run\0", "mudhut\0install\0--prefix=/x/Adobe\0photoshop\0",
+                     "mudhut\0install\0photoshop\0--prefix\0/x/Adobe/\0"] {
+            assert!(is_install_into(same.as_bytes(), p), "{same:?}");
+        }
     }
 
     #[test]
