@@ -289,9 +289,21 @@ fn plan_job(
     app: &InstalledApp,
     to: Option<&str>,
     allow_unverified: bool,
+    runtime: Option<&str>,
 ) -> Result<Option<Job>> {
     let platform = ledger.app(&app.id).map(|la| ledger.platform_for(la).to_string()).unwrap_or_else(|| "win64".into());
-    let cands = candidates(ledger, &platform, &app.sap)?;
+    plan_from(candidates(ledger, &platform, &app.sap)?, verified, app, to, allow_unverified, runtime)
+}
+
+/// The update of `app` out of the builds Adobe offers (`cands`).
+fn plan_from(
+    cands: Vec<Candidate>,
+    verified: &crate::verified::List,
+    app: &InstalledApp,
+    to: Option<&str>,
+    allow_unverified: bool,
+    runtime: Option<&str>,
+) -> Result<Option<Job>> {
     let (iv, base, adopt_from) = crate::updates::installed_identity(app, &cands);
     let Some(base) = base else {
         return Err(Failure::new(
@@ -340,6 +352,10 @@ fn plan_job(
         )
         .with("prefix_changed", false)
         .into());
+    }
+    // As `check-updates` does.
+    if let Some(why) = crate::updates::needs_runtime(verified.verified(&app.sap, &target.base(), &target.product_version), runtime) {
+        return Err(Failure::new("needs-runtime", EX_DEP, format!("{}: {why} Nothing was changed.", app.name)).with("prefix_changed", false).into());
     }
     let verified_target = is_verified(&target);
     if !verified_target && !allow_unverified {
@@ -658,9 +674,10 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     }
     let mut outcomes: Vec<Outcome> = Vec::new();
     let mut jobs: Vec<Job> = Vec::new();
+    let runtime = crate::updates::prefix_runtime(prefix);
     for a in &wanted {
         em.set_app(Some(&a.id));
-        match plan_job(&ledger, &vl.list, a, o.to.as_deref(), o.allow_unverified) {
+        match plan_job(&ledger, &vl.list, a, o.to.as_deref(), o.allow_unverified, runtime.as_deref()) {
             Ok(Some(mut j)) => match resolve_job(&ledger, &mut j) {
                 Ok(()) => jobs.push(j),
                 Err(e) => push(em, &mut outcomes, fail_outcome(&a.id, a.version.clone(), None, &e)),
@@ -1186,6 +1203,25 @@ mod tests {
             }
             drop(lock);
             let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+
+    #[test]
+    fn a_build_that_needs_a_newer_runtime_is_refused_before_its_download() {
+        let list: crate::verified::List = serde_json::from_str(include_str!("../ledger/verified.json")).unwrap();
+        let (old, new) = ("9.6.202609231659", "10.0.202610291525");
+        let app = InstalledApp { sap: "LRCC".into(), name: "Lightroom".into(), base: Some("1.0".into()), ..installed("lightroomcc", 2026, old) };
+        let cand = |v: &str| Candidate {
+            sap: "LRCC".into(), feed_version: crate::version::label(v), product_version: v.into(), base_version: Some("1.0".into()),
+            build_guid: v.into(), platform: "win64".into(),
+        };
+        let plan = |runtime| plan_from(vec![cand(new), cand(old)], &list, &app, None, false, runtime);
+        let e = plan(Some("11.10-187")).err().expect("refused");
+        let f = crate::failure::find(&e).unwrap();
+        assert_eq!((f.code, f.exit), ("needs-runtime", 4));
+        assert!(f.message.contains("neutron update") && f.message.contains("11.10-206"), "{}", f.message);
+        for enough in ["11.10-206", "11.10-238"] {
+            assert_eq!(plan(Some(enough)).unwrap().unwrap().target.product_version, new);
         }
     }
 

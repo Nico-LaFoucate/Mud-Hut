@@ -177,6 +177,12 @@ pub fn runtime_at_least(have: &str, want: &str) -> bool {
     k(have) >= k(want)
 }
 
+/// Why the build `entry` cannot run on the prefix's runtime, if the verified list says so.
+pub fn needs_runtime(entry: Option<&crate::verified::Entry>, have: Option<&str>) -> Option<String> {
+    let (min, have) = (entry?.min_runtime.as_deref()?, have?);
+    (!runtime_at_least(have, min)).then(|| format!("This version needs a newer Neutron. Run `neutron update` first (it needs {min}, this prefix has {have})."))
+}
+
 /// One prefix of the check result.
 fn check_prefix(
     prefix: &str,
@@ -234,10 +240,8 @@ fn check_prefix(
                 Some(why)
             } else if runtime.is_none() {
                 Some("This prefix's Neutron runtime is not installed. Run `neutron update` first.".into())
-            } else if let (Some(min), Some(have)) = (entry.and_then(|e| e.min_runtime.as_deref()), runtime.as_deref()) {
-                (!runtime_at_least(have, min)).then(|| format!("This version needs a newer Neutron. Run `neutron update` first (it needs {min}, this prefix has {have})."))
             } else {
-                None
+                needs_runtime(entry, runtime.as_deref())
             };
             update = json!({
                 "kind": "in_place",
