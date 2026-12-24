@@ -69,11 +69,20 @@ pub struct Meta {
     pub to: Option<String>,
     /// "reflink" | "copy".
     pub mode: String,
-    /// "pre-update" | "committed" | "rolled-back" | "rollback-failed".
+    /// "creating" | "pre-update" | "committed" | "rolled-back" | "rollback-failed" (a restore began
+    /// and did not reach its end).
     pub state: String,
     pub mudhut: String,
     pub entries: Vec<Entry>,
     pub hives: Vec<String>,
+}
+
+impl Meta {
+    /// Its update, or putting it back, did not reach its end: the prefix may be between two
+    /// versions and this copy is the way out.
+    pub fn unfinished(&self) -> bool {
+        self.state == "pre-update" || self.state == "rollback-failed"
+    }
 }
 
 pub fn root(prefix: &Path) -> PathBuf {
@@ -538,6 +547,10 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
     let mut notes = Vec::new();
     let trash = crate::state::dir(prefix).join("trash").join(&meta.id);
     fs::create_dir_all(&trash)?;
+    // Said before anything moves: a run that fails or is cut off is then taken up again by
+    // `mudhut rollback` or the next update. (A full disk may refuse this; the renames still work.)
+    meta.state = "rollback-failed".into();
+    let _ = write_meta(dir, meta);
     for (i, e) in meta.entries.iter().enumerate() {
         let cur = prefix.join(&e.rel);
         let snap = dir.join("files").join(stored(&e.rel));
@@ -596,10 +609,18 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
     Ok(notes)
 }
 
+/// The snapshot `mudhut rollback` puts back: the newest one that can be, of `app` or with the id
+/// `id` when given. One whose earlier restore failed can be tried again.
+pub fn pick(prefix: &Path, app: Option<&str>, id: Option<&str>) -> Option<(PathBuf, Meta)> {
+    list(prefix).into_iter().rev().find(|(_, m)| {
+        (m.state == "committed" || m.unfinished()) && id.map(|s| s == m.id).unwrap_or(true) && app.map(|a| a == m.app).unwrap_or(true)
+    })
+}
+
 /// Whether `id` may be rolled back now: no later snapshot of this prefix is still in place.
 pub fn check_order(prefix: &Path, meta: &Meta) -> Result<()> {
     for (_, m) in list(prefix) {
-        if m.created_secs > meta.created_secs && (m.state == "committed" || m.state == "pre-update") {
+        if m.created_secs > meta.created_secs && (m.state == "committed" || m.unfinished()) {
             bail!(crate::failure::Failure::new(
                 "rollback-order",
                 crate::failure::EX_FAIL,
@@ -617,8 +638,9 @@ pub fn check_order(prefix: &Path, meta: &Meta) -> Result<()> {
 }
 
 /// Delete snapshots: of `app`'s older committed ones (after a successful update), or all
-/// committed/rolled-back ones beyond the newest `keep` per app (`snapshots --prune`). A
-/// "pre-update" snapshot (an update was cut off) is never pruned. Returns what was removed.
+/// committed/rolled-back ones beyond the newest `keep` per app (`snapshots --prune`). An
+/// unfinished one (its update was cut off, or putting it back failed) is never pruned. Returns
+/// what was removed.
 pub fn prune(prefix: &Path, app: Option<&str>, keep: usize, except: Option<&str>) -> Vec<String> {
     let mut removed = Vec::new();
     let all = list(prefix);
@@ -626,7 +648,7 @@ pub fn prune(prefix: &Path, app: Option<&str>, keep: usize, except: Option<&str>
     apps.sort();
     apps.dedup();
     for a in apps.iter().filter(|a| app.map(|x| x == a.as_str()).unwrap_or(true)) {
-        let mine: Vec<&(PathBuf, Meta)> = all.iter().filter(|(_, m)| &m.app == a && m.state != "pre-update" && m.state != "creating").collect();
+        let mine: Vec<&(PathBuf, Meta)> = all.iter().filter(|(_, m)| &m.app == a && !m.unfinished() && m.state != "creating").collect();
         let n = mine.len();
         for (d, m) in mine.into_iter().take(n.saturating_sub(keep)) {
             if Some(m.id.as_str()) == except {
@@ -808,6 +830,25 @@ mod tests {
             restore(&p, &dir, &mut meta, &[h]).unwrap();
             assert!(fs::read(p.join(h)).unwrap().starts_with(b"old "), "{h}");
         }
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_restore_that_failed_once_can_be_tried_again() {
+        let p = fixture();
+        let app = "drive_c/Program Files/Adobe/Adobe Audition 2026";
+        let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), scope(&p, app, None, &[])).unwrap();
+        fs::write(p.join(app).join("Adobe Audition.exe"), b"NEW exe").unwrap();
+        fs::create_dir_all(p.join("system.reg.part")).unwrap();
+        assert!(restore(&p, &dir, &mut meta, HIVES).is_err());
+        assert_eq!(list(&p)[0].1.state, "rollback-failed", "on disk too, whoever asked for it");
+        assert!(prune(&p, None, 0, None).is_empty(), "the only way back is not pruned");
+        fs::remove_dir(p.join("system.reg.part")).unwrap();
+        let (dir, mut meta) = pick(&p, Some("audition"), None).expect("`mudhut rollback` finds it");
+        restore(&p, &dir, &mut meta, HIVES).unwrap();
+        assert_eq!(fs::read(p.join(app).join("Adobe Audition.exe")).unwrap(), b"old exe");
+        assert_eq!(fs::read(p.join("system.reg")).unwrap(), b"old system");
+        assert!(pick(&p, Some("audition"), None).is_none(), "used up");
         let _ = fs::remove_dir_all(&p);
     }
 

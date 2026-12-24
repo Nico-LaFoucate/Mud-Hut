@@ -491,9 +491,20 @@ pub(crate) fn stamped_wine(prefix: &Path) -> Option<PathBuf> {
     crate::hdpim::runtime_for_prefix(&home, prefix)
 }
 
-fn auto_rollback(em: &Emitter, prefix: &Path, dir: &Path, meta: &mut crate::snapshot::Meta) -> Result<Vec<String>> {
+fn auto_rollback(em: &Emitter, prefix: &Path, dir: &Path, meta: &mut crate::snapshot::Meta, wait: Duration) -> Result<Vec<String>> {
     em.progress("rollback", 10, "putting the previous version back");
-    quiesce(em, prefix)?;
+    // What Adobe's installer had started (Microsoft's setups, a plug-in's own installer) can
+    // outlive it for a moment. No app can be open: the prefix is held.
+    let deadline = std::time::Instant::now() + wait;
+    while crate::busy::scan(prefix).blocking() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Not quiesce's own words: they say that nothing was changed.
+    quiesce(em, prefix).map_err(|_| {
+        let b = crate::busy::scan(prefix);
+        let left = if b.blocking() { b.blocking_names() } else { crate::busy::prefix_procs(prefix).iter().map(|p| p.exe_name()).collect() };
+        anyhow::anyhow!("still running in this prefix: {}", left.join(", "))
+    })?;
     let notes = crate::snapshot::restore(prefix, dir, meta, crate::snapshot::HIVES)?;
     em.progress("rollback", 80, "neutron prefix provision");
     let _ = crate::install::provision_quiet(prefix, stamped_wine(prefix).as_deref());
@@ -554,9 +565,10 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     }
 
     // An update that was cut off (power loss, a killed process) left its snapshot in
-    // "pre-update": put it back before anything else.
+    // "pre-update", and a rollback that failed or was cut off in "rollback-failed": put it back
+    // before anything else.
     if let Some(l) = lock.as_mut() {
-        let cut: Vec<_> = crate::snapshot::list(prefix).into_iter().filter(|(_, m)| m.state == "pre-update").collect();
+        let cut: Vec<_> = crate::snapshot::list(prefix).into_iter().filter(|(_, m)| m.unfinished()).rev().collect();
         if !cut.is_empty() && !l.take_prefix(prefix, "update")? {
             return Err(state::already_running(prefix));
         }
@@ -772,16 +784,15 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
                     oc.extra.insert("code".into(), json!(code));
                 }
                 match snap {
-                    Some((d, mut m)) => match auto_rollback(em, prefix, &d, &mut m) {
+                    Some((d, mut m)) => match auto_rollback(em, prefix, &d, &mut m, Duration::from_secs(180)) {
                         Ok(_) => {
                             oc.state = "rolled_back".into();
                             oc.exit = EX_ROLLED_BACK;
                             oc.message = format!("The update didn't finish, so the previous version ({}) was put back. {reason}", j.from.as_deref().map(crate::version::label).unwrap_or_default());
                         }
                         Err(re) => {
-                            m.state = "rollback-failed".into();
-                            let _ = crate::snapshot::write_meta(&d, &m);
-                            oc.message = format!("The update didn't finish, and putting the previous version back failed too ({re:#}). The copy is kept in {}. {reason}", d.display());
+                            let what = if m.state == "pre-update" { "the previous version could not be put back yet" } else { "putting the previous version back failed too" };
+                            oc.message = format!("The update didn't finish, and {what} ({re:#}). The copy is kept in {}; running the update again puts it back first. {reason}", d.display());
                         }
                     },
                     None => {
@@ -913,17 +924,7 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
     if busy.blocking() {
         return Err(busy_failure(&busy, "Rolling back"));
     }
-    let all = crate::snapshot::list(prefix);
-    let pick = all
-        .iter()
-        .rev()
-        .find(|(_, m)| {
-            (m.state == "committed" || m.state == "pre-update")
-                && snapshot.map(|s| s == m.id).unwrap_or(true)
-                && app.map(|a| a == m.app).unwrap_or(true)
-        })
-        .cloned();
-    let Some((dir, mut meta)) = pick else {
+    let Some((dir, mut meta)) = crate::snapshot::pick(prefix, app, snapshot) else {
         return Err(Failure::new(
             "no-snapshot",
             EX_FAIL,
@@ -959,11 +960,9 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
     let notes = match r {
         Ok(n) => n,
         Err(e) => {
-            meta.state = "rollback-failed".into();
-            let _ = crate::snapshot::write_meta(&dir, &meta);
             st.in_progress = None;
             let _ = state::write_state(prefix, &st);
-            return Err(Failure::new("rollback-failed", EX_ROLLBACK_FAILED, format!("Putting the previous version back failed ({e:#}). The copy is kept in {}.", dir.display())).into());
+            return Err(Failure::new("rollback-failed", EX_ROLLBACK_FAILED, format!("Putting the previous version back failed ({e:#}). The copy is kept in {}; run the rollback again to finish it.", dir.display())).into());
         }
     };
     em.progress("provision", 60, "neutron prefix provision");
@@ -1067,5 +1066,28 @@ mod tests {
         // No install of the build's year: nothing is skipped, planning explains the build.
         assert!(!other_year_of_target(&apps, &y25, Some("27.0.0.40")));
         assert!(!other_year_of_target(&apps, &apps[2], Some("26.5.2.3")), "another app's year does not count");
+    }
+
+    fn temp_prefix(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mudhut-update-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(p.join("drive_c/Program Files/Adobe/Adobe After Effects 2026")).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_leftover_installer_leaves_the_copy_usable() {
+        use std::os::unix::process::CommandExt;
+        let p = temp_prefix("leftover");
+        let (dir, mut meta) = crate::snapshot::create(&p, "aftereffects", "AEFT", Some("26.3.0.87"), Some("26.5.0.89"), vec![]).unwrap();
+        let mut left = std::process::Command::new("sleep").arg0("C:\\x\\Cinema 4D Installer.exe").arg("30").env("WINEPREFIX", &p).spawn().unwrap();
+        let r = auto_rollback(&Emitter::new(true), &p, &dir, &mut meta, Duration::from_millis(600));
+        let _ = left.kill();
+        let _ = left.wait();
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("Cinema 4D Installer.exe") && !e.contains("Nothing was changed"), "{e}");
+        assert_eq!(meta.state, "pre-update", "nothing was put back, so nothing failed");
+        assert!(crate::snapshot::pick(&p, Some("aftereffects"), None).is_some());
+        let _ = std::fs::remove_dir_all(&p);
     }
 }
