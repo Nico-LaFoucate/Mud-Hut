@@ -51,21 +51,50 @@ impl Source {
         find_child(&self.base, "Program Files").and_then(|pf| find_child(&pf, "Adobe"))
     }
 
-    /// The installed directory for `app`, if present (e.g. `.../Adobe Photoshop 2025`).
+    /// The folders under `Program Files/Adobe` named like `app`, whatever is in them.
+    fn named_dirs(&self, app: &App) -> Vec<PathBuf> {
+        let Some(entries) = self.program_files_adobe().and_then(|p| std::fs::read_dir(p).ok()) else { return vec![] };
+        entries
+            .flatten()
+            .filter(|e| e.path().is_dir() && e.file_name().to_string_lossy().starts_with(app.dir_prefix))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    /// Every installed version of `app`, newest first: the folders that hold its program. A folder
+    /// without it (what an uninstall leaves behind, or another product: "Adobe Photoshop Elements")
+    /// is not an install. A beta comes after every regular version.
+    pub fn app_dirs(&self, app: &App) -> Vec<PathBuf> {
+        let mut found: Vec<_> = self
+            .named_dirs(app)
+            .into_iter()
+            .filter_map(|dir| {
+                let exe = find_exe(&dir, app)?;
+                let name = dir.file_name()?.to_string_lossy().to_string();
+                let regular = !name.to_lowercase().contains("(beta)");
+                // The same build twice ("Adobe Photoshop 2026 - Copy"): the shorter name is Adobe's.
+                let name = std::cmp::Reverse(name);
+                Some(((regular, crate::inventory::year_of(&name.0), crate::pe::file_version(&exe), name), dir))
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().map(|(_, d)| d).collect()
+    }
+
+    /// The installed directory for `app`, if present (e.g. `.../Adobe Photoshop 2025`): the newest.
     pub fn app_dir(&self, app: &App) -> Option<PathBuf> {
-        let pfa = self.program_files_adobe()?;
-        let entries = std::fs::read_dir(&pfa).ok()?;
-        for e in entries.flatten() {
-            if !e.path().is_dir() {
-                continue;
-            }
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(app.dir_prefix) {
-                return Some(e.path());
-            }
+        self.app_dirs(app).into_iter().next()
+    }
+
+    /// Why `app_dir` found nothing, for the user.
+    pub fn why_missing(&self, app: &App) -> String {
+        let empty: Vec<String> = self.named_dirs(app).iter().map(|d| folder_name(d)).collect();
+        let exe = app.exe.rsplit('/').next().unwrap_or(app.exe);
+        let mut why = format!("{} not found in {}", app.name, self.base.display());
+        if !empty.is_empty() {
+            why += &format!(" ({exe} is not in {})", empty.join(", "));
         }
-        None
+        why
     }
 
     /// The shared Adobe runtime + app-data directories that exist in this source.
@@ -98,9 +127,18 @@ impl Source {
     }
 }
 
+pub fn folder_name(dir: &Path) -> String {
+    dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// The app's program in its folder `dir`, if it is there.
+pub fn find_exe(dir: &Path, app: &App) -> Option<PathBuf> {
+    app.exe.split('/').try_fold(dir.to_path_buf(), |d, c| find_child(&d, c)).filter(|p| p.is_file())
+}
+
 /// Case-insensitive single-level child lookup (Windows trees copied onto a
 /// case-sensitive Linux FS may vary in case).
-fn find_child(dir: &Path, name: &str) -> Option<PathBuf> {
+pub fn find_child(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
     if exact.exists() {
         return Some(exact);
@@ -115,4 +153,74 @@ fn find_child(dir: &Path, name: &str) -> Option<PathBuf> {
                 .map(|n| n.to_string_lossy().to_lowercase() == want)
                 .unwrap_or(false)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(tag: &str, files: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("mudhut-source-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in files {
+            let p = root.join("Program Files/Adobe").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"MZ").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn the_newest_folder_with_the_program_is_taken() {
+        let ps = crate::catalog::find("photoshop").unwrap();
+        let mut files = vec![
+            "Adobe Photoshop 2027/Presets/left.abr",
+            "Adobe Photoshop (Beta)/Photoshop.exe",
+            "Adobe Photoshop 2025/Photoshop.exe",
+            "Adobe Photoshop 2026/photoshop.EXE",
+            "Adobe Photoshop CC 2019/Photoshop.exe",
+            "Adobe Photoshop Elements 2028/PhotoshopElementsEditor.exe",
+        ];
+        for _ in 0..files.len() {
+            files.rotate_left(1);
+            let root = tree("newest", &files);
+            let src = Source::discover(&root).unwrap();
+            let names: Vec<String> = src.app_dirs(&ps).iter().map(|d| folder_name(d)).collect();
+            assert_eq!(
+                names,
+                ["Adobe Photoshop 2026", "Adobe Photoshop 2025", "Adobe Photoshop CC 2019", "Adobe Photoshop (Beta)"]
+            );
+            assert_eq!(src.app_dir(&ps).map(|d| folder_name(&d)).as_deref(), Some("Adobe Photoshop 2026"));
+            let acq = crate::windows::acquire(Some(&root), Some("photoshop"), false).unwrap();
+            assert!(acq.notes[0].contains("Adobe Photoshop 2026"), "{:?}", acq.notes);
+            assert!(acq.notes[0].contains("Adobe Photoshop 2025"), "names what was left: {:?}", acq.notes);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_hand_made_copy_of_the_folder_is_not_preferred() {
+        // Explorer names a copied folder in the language of Windows.
+        let root = tree("handmade", &[
+            "Adobe Photoshop 2026/Photoshop.exe",
+            "Adobe Photoshop 2026 - Copy/Photoshop.exe",
+            "Adobe Photoshop 2026 — копия/Photoshop.exe",
+        ]);
+        let ps = crate::catalog::find("photoshop").unwrap();
+        let src = Source::discover(&root).unwrap();
+        assert_eq!(src.app_dirs(&ps).len(), 3);
+        assert_eq!(src.app_dir(&ps).map(|d| folder_name(&d)).as_deref(), Some("Adobe Photoshop 2026"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_leftover_folder_is_not_an_install() {
+        let root = tree("leftover", &["Adobe After Effects 2025/Support Files/Plug-ins/x.aex"]);
+        let ae = crate::catalog::find("aftereffects").unwrap();
+        let src = Source::discover(&root).unwrap();
+        assert_eq!(src.app_dir(&ae), None);
+        let e = crate::windows::acquire(Some(&root), Some("aftereffects"), false).err().unwrap().to_string();
+        assert!(e.contains("AfterFX.exe") && e.contains("Adobe After Effects 2025"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

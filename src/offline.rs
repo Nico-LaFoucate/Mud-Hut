@@ -112,8 +112,8 @@ pub fn install(
     );
     // The language is chosen among what the PACKAGE staged, not what Adobe offers: an offline
     // package holds the languages it was made with.
-    let (lang, why) = crate::lang::choose(lang, crate::lang::desktop_language().as_deref(),
-                                          &crate::lang::available(&manifest))?;
+    let (lang, why) =
+        staged_language(lang, crate::lang::desktop_language().as_deref(), &manifest, &build, &products)?;
     em.note(&format!("install language: {why}"));
     let mut plan = crate::feed::plan(&build, &manifest, &lang);
     if plan.packages.is_empty() {
@@ -251,6 +251,50 @@ pub fn install(
     r
 }
 
+/// The language to install from the package, and why. The manifest names every language Adobe offers
+/// the app in; a package often holds the files of only one of them.
+fn staged_language(
+    requested: Option<&str>,
+    desktop: Option<&str>,
+    manifest: &Manifest,
+    build: &Build,
+    products: &Path,
+) -> Result<(String, String)> {
+    let offered = crate::lang::available(manifest);
+    let is_language_file =
+        |path: &str| manifest.packages.package.iter().any(|p| p.path == path && p.condition.contains("[installLanguage]"));
+    let staged: Vec<String> = offered
+        .iter()
+        .filter(|l| {
+            let mut plan = crate::feed::plan(build, manifest, l);
+            plan.packages.retain(|p| is_language_file(&p.path));
+            missing_packages(&plan, products).is_empty()
+        })
+        .cloned()
+        .collect();
+    if staged.is_empty() {
+        // One package for every language, or none of them here (reported as incomplete).
+        return crate::lang::choose(requested, desktop, &offered);
+    }
+    if requested.is_some() {
+        return crate::lang::choose(requested, None, &staged).map_err(|_| {
+            anyhow::anyhow!(
+                "this package does not contain the app in '{}'. It contains: {}",
+                requested.unwrap_or_default(),
+                staged.join(", ")
+            )
+        });
+    }
+    let (wanted, why) = crate::lang::choose(None, desktop, &offered)?;
+    if staged.contains(&wanted) {
+        return Ok((wanted, why));
+    }
+    let (near, _) = crate::lang::choose(None, desktop, &staged)?;
+    let lang = if staged.contains(&near) { near } else { staged[0].clone() };
+    let why = format!("{lang} (this package does not contain the app in {wanted}; it contains: {})", staged.join(", "));
+    Ok((lang, why))
+}
+
 /// Read a component's staged `Application.json`, returning the typed manifest
 /// plus a [`Build`] assembled from the manifest's own Platform/BuildGuid fields
 /// (the fields `download` gets from the product feed — here fully local).
@@ -305,5 +349,61 @@ fn is_writable(dir: &Path) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A package made with some of the app's languages: (its folder, manifest, build).
+    fn package(tag: &str, staged: &[&str]) -> (PathBuf, Manifest, Build) {
+        let dir = std::env::temp_dir().join(format!("mudhut-offline-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("PHSP")).unwrap();
+        let mut packages = vec![serde_json::json!({"PackageName": "Core", "Type": "core", "Path": "/x/Core.zip"})];
+        for l in ["de_DE", "en_US", "fr_FR"] {
+            packages.push(serde_json::json!({"PackageName": format!("Lang-{l}"), "Path": format!("/x/Lang-{l}.zip"),
+                "Condition": format!("[OSProcessorFamily]==64-bit && [installLanguage]=={l}")}));
+        }
+        let app = serde_json::json!({"ProductVersion": "27.8.0.13", "SAPCode": "PHSP", "Platform": "win64",
+            "Packages": {"Package": packages}});
+        fs::write(dir.join("PHSP/Application.json"), app.to_string()).unwrap();
+        fs::write(dir.join("PHSP/Core.zip"), b"x").unwrap();
+        for l in staged {
+            fs::write(dir.join(format!("PHSP/Lang-{l}.zip")), b"x").unwrap();
+        }
+        let (m, b) = read_manifest(&dir, "PHSP", "photoshop").unwrap();
+        (dir, m, b)
+    }
+
+    #[test]
+    fn the_language_is_one_the_package_holds() {
+        let (dir, m, b) = package("en", &["en_US"]);
+        let pick = |want: Option<&str>, desktop: Option<&str>| staged_language(want, desktop, &m, &b, &dir);
+        let (lang, why) = pick(None, Some("de_DE")).unwrap();
+        assert_eq!(lang, "en_US");
+        assert!(why.contains("de_DE"), "says what is missing: {why}");
+        assert_eq!(missing_packages(&crate::feed::plan(&b, &m, &lang), &dir), Vec::<String>::new());
+        assert_eq!(pick(Some("en_US"), Some("de_DE")).unwrap().0, "en_US");
+        let e = pick(Some("de_DE"), None).err().expect("refused").to_string();
+        assert!(e.contains("de_DE") && e.contains("en_US"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // No English in it: the language it does hold, not a missing en_US.
+        let (dir, m, b) = package("de", &["de_DE"]);
+        assert_eq!(staged_language(None, Some("en_US"), &m, &b, &dir).unwrap().0, "de_DE");
+        assert_eq!(staged_language(None, Some("nl_NL"), &m, &b, &dir).unwrap().0, "de_DE");
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, m, b) = package("two", &["en_US", "fr_FR"]);
+        assert_eq!(staged_language(None, Some("fr_CA"), &m, &b, &dir).unwrap().0, "fr_FR");
+        let _ = fs::remove_dir_all(&dir);
+
+        // No language package at all is an incomplete package, whatever the language.
+        let (dir, m, b) = package("none", &[]);
+        let lang = staged_language(None, Some("de_DE"), &m, &b, &dir).unwrap().0;
+        assert_eq!(missing_packages(&crate::feed::plan(&b, &m, &lang), &dir).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

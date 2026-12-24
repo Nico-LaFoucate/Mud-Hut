@@ -116,12 +116,16 @@ pub fn file_version_string(path: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    /// A minimal PE32 with one section holding a resource tree RT_VERSION/1/1033 -> a
-    /// VS_VERSIONINFO blob carrying VS_FIXEDFILEINFO 27.8.0.13.
     fn tiny_pe() -> Vec<u8> {
+        pe_with_version([27, 8, 0, 13])
+    }
+
+    /// A minimal PE32 with one section holding a resource tree RT_VERSION/1/1033 -> a
+    /// VS_VERSIONINFO blob carrying VS_FIXEDFILEINFO with this version.
+    pub fn pe_with_version(v: [u16; 4]) -> Vec<u8> {
         let mut f = vec![0u8; 0x400];
         f[0] = b'M';
         f[1] = b'Z';
@@ -153,8 +157,9 @@ mod tests {
         f[r + 0x4c..r + 0x50].copy_from_slice(&0x60u32.to_le_bytes());
         let b = r + 0x60 + 0x28; // somewhere inside the blob, dword aligned
         f[b..b + 4].copy_from_slice(&0xFEEF04BDu32.to_le_bytes());
-        f[b + 8..b + 12].copy_from_slice(&((27u32 << 16) | 8).to_le_bytes());
-        f[b + 12..b + 16].copy_from_slice(&13u32.to_le_bytes());
+        let pair = |hi: u16, lo: u16| ((u32::from(hi) << 16) | u32::from(lo)).to_le_bytes();
+        f[b + 8..b + 12].copy_from_slice(&pair(v[0], v[1]));
+        f[b + 12..b + 16].copy_from_slice(&pair(v[2], v[3]));
         f
     }
 

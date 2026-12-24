@@ -8,7 +8,7 @@
 //! Adobe's identity for "the same product" is (SAPCode, BaseVersion); an in-place update keeps
 //! both and moves BuildVersion.
 //!
-//! Read-only, without wine: opened with `immutable=1`, so SQLite takes no lock and writes no
+//! Read without wine, and written only by [`import`]. Reading: opened with `immutable=1`, so SQLite takes no lock and writes no
 //! journal into the prefix. A torn read is possible only while an installer is writing, and the
 //! callers skip the read when one runs in the prefix.
 
@@ -21,7 +21,7 @@ use serde::Serialize;
 /// The database, relative to the prefix.
 pub const DB_REL: &str = "drive_c/Program Files (x86)/Common Files/Adobe/caps/hdpim.db";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Product {
     pub sap: String,
     /// The `ProductVersion` column: Adobe's codex version ("27.8", "26.3.1").
@@ -227,13 +227,54 @@ pub fn read_file(path: &Path) -> Result<Db> {
     Ok(Db { products })
 }
 
+/// The tables of hdpim.db with their columns (all of them key on SAPCode + ProductVersion).
+const TABLES: &[(&str, &str)] = &[
+    ("product_installation_info", "SAPCode, ProductVersion, ProcessorFamily, Status"),
+    ("product_installation_meta_info", "SAPCode, ProductVersion, ProcessorFamily, Key, Value"),
+    ("package_installation_info", "SAPCode, ProductVersion, ProcessorFamily, PackageName, PackageVersion"),
+    ("package_installation_meta_info", "SAPCode, ProductVersion, ProcessorFamily, PackageName, PackageVersion, Key, Value"),
+];
+
+/// Record `product` in the database `ours` exactly as the database `theirs` has it (an app copied
+/// from the Windows install `theirs` belongs to), in place of the `stale` versions of it. Every
+/// other row of `ours` stays. All or nothing.
+pub fn import(ours: &Path, theirs: &Path, product: &Product, stale: &[&Product]) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+    let mut conn = Connection::open_with_flags(ours, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI)
+        .with_context(|| format!("opening {}", ours.display()))?;
+    conn.execute("ATTACH ?1 AS win", [sqlite_uri(theirs)]).with_context(|| format!("opening {}", theirs.display()))?;
+    let tx = conn.transaction()?;
+    // The base version has metadata of its own beside the product's ("LatestInstalledVersion").
+    let base = product.base().unwrap_or(&product.codex);
+    for (table, columns) in TABLES {
+        for p in stale {
+            tx.execute(&format!("DELETE FROM main.{table} WHERE SAPCode = ?1 AND ProductVersion = ?2"), [&p.sap, &p.codex])?;
+        }
+        tx.execute(
+            &format!(
+                "INSERT OR REPLACE INTO main.{table} ({columns}) SELECT {columns} FROM win.{table} \
+                 WHERE SAPCode = ?1 AND ProductVersion IN (?2, ?3)"
+            ),
+            [product.sap.as_str(), &product.codex, base],
+        )
+        .with_context(|| format!("copying {table}"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// A Windows path recorded by Adobe (`C:\Program Files\Adobe\...`) inside `prefix`. Only `C:`
 /// paths map; each component is matched case-insensitively when the exact name is absent
 /// (Windows names are case-insensitive, a Linux copy of them is not).
 pub fn win_to_prefix(prefix: &Path, win: &str) -> Option<PathBuf> {
+    win_to_drive(&prefix.join("drive_c"), win)
+}
+
+/// The same inside `drive`, a folder that holds what is on `C:`.
+pub fn win_to_drive(drive: &Path, win: &str) -> Option<PathBuf> {
     let w = win.trim().replace('/', "\\");
     let rest = w.strip_prefix("C:\\").or_else(|| w.strip_prefix("c:\\"))?;
-    let mut cur = prefix.join("drive_c");
+    let mut cur = drive.to_path_buf();
     for comp in rest.split('\\').filter(|c| !c.is_empty()) {
         let exact = cur.join(comp);
         if exact.exists() {

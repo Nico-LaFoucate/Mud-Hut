@@ -35,6 +35,7 @@ mod pe;
 mod remove;
 mod snapshot;
 mod source;
+mod stage;
 mod state;
 mod update;
 mod updates;
