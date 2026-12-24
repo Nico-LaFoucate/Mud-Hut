@@ -84,13 +84,17 @@ impl Aside {
         let to = root.join(path.strip_prefix(&self.prefix).unwrap_or(path));
         let parent = to.parent().unwrap_or(root);
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        self.files += 1;
         Ok(to)
     }
 
+    /// Keep `path` as it was before this copy: a second call for the same file changes nothing.
     fn keep_copy(&mut self, path: &Path) -> Result<()> {
         let to = self.slot(path)?;
+        if to.exists() {
+            return Ok(());
+        }
         fs::copy(path, &to).with_context(|| format!("keeping a copy of {}", path.display()))?;
+        self.files += 1;
         Ok(())
     }
 
@@ -100,32 +104,38 @@ impl Aside {
             // The folder can be a link to another drive.
             fs::copy(path, &to).and_then(|_| fs::remove_file(path)).with_context(|| format!("moving {} aside", path.display()))?;
         }
+        self.files += 1;
         Ok(())
     }
 
     /// What to tell the user, if anything was kept.
     pub fn note(&self) -> Option<String> {
-        let root = self.root.as_ref()?;
-        Some(format!("{} earlier file(s) were replaced. They are kept in {}", self.files, root.display()))
+        let root = self.root.as_ref().filter(|_| self.files > 0)?;
+        Some(format!("{} earlier file(s) were replaced or taken out. They are kept in {}", self.files, root.display()))
     }
 }
 
-/// Copy one file, with its modification time, so that `dst` is either the old file or the whole new one.
-fn place(src: &Path, dst: &Path) -> Result<()> {
+/// Copy one file, with its modification time, so that `dst` is either the old file or the whole new
+/// one. With `aside`, the old file is kept there; it moves only once the new one is complete, so a
+/// full disk or an unreadable source leaves it where it was.
+fn place(src: &Path, dst: &Path, aside: Option<&mut Aside>) -> Result<()> {
     let part = dst.with_file_name(".mudhut-part");
     let _ = fs::remove_file(&part);
-    fs::copy(src, &part)
-        .and_then(|_| {
-            if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
-                let _ = fs::File::open(&part).and_then(|f| f.set_modified(t));
-            }
-            fs::rename(&part, dst)
-        })
-        .map_err(|e| {
-            let _ = fs::remove_file(&part);
-            e
-        })
-        .with_context(|| format!("copy {}", src.display()))
+    let done = (|| -> Result<()> {
+        fs::copy(src, &part)?;
+        if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
+            let _ = fs::File::open(&part).and_then(|f| f.set_modified(t));
+        }
+        if let Some(aside) = aside {
+            aside.take(dst)?;
+        }
+        fs::rename(&part, dst)?;
+        Ok(())
+    })();
+    if done.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    done.with_context(|| format!("copy {}", src.display()))
 }
 
 #[derive(PartialEq)]
@@ -235,18 +245,23 @@ pub fn copy_app(
     write_list(&list, &both)?;
 
     for (from, to, key) in &files {
-        let expendable = !to.exists() || match compare(from, to).with_context(|| format!("comparing {}", from.display()))? {
-            Contents::Same => {
-                tick(stamp(from)?.0);
-                continue;
-            }
-            Contents::Cut => true,
-            Contents::Different => before.get(key).is_some_and(|s| stamp(to).is_ok_and(|t| s.contains(&t))),
+        let found = if to.exists() {
+            compare(from, to).with_context(|| format!("comparing {}", from.display()))?
+        } else {
+            Contents::Cut
         };
-        if !expendable {
-            aside.take(to)?;
+        match found {
+            Contents::Same => {}
+            Contents::Cut => place(from, to, None)?,
+            Contents::Different => {
+                let expendable = before.get(key).is_some_and(|s| stamp(to).is_ok_and(|t| s.contains(&t)));
+                place(from, to, if expendable { None } else { Some(&mut *aside) })?;
+            }
         }
-        place(from, to)?;
+        // The file can carry another time than the source's: an older Mud Hut did not copy it.
+        if let Ok(t) = stamp(to) {
+            now.entry(key.clone()).or_default().push(t);
+        }
         tick(stamp(from)?.0);
     }
 
@@ -306,16 +321,13 @@ fn shared_folder(src: &Path, dst: &Path, newer: bool, aside: &mut Aside, tick: &
 
     for (from, to) in &files {
         if !to.exists() {
-            place(from, to)?;
+            place(from, to, None)?;
         } else {
             // Adobe's records describe this prefix, not the Windows machine.
             let record = to.extension().is_some_and(|e| e.eq_ignore_ascii_case("db"));
             match compare(from, to).with_context(|| format!("comparing {}", from.display()))? {
-                Contents::Cut => place(from, to)?,
-                Contents::Different if newer && !record => {
-                    aside.take(to)?;
-                    place(from, to)?;
-                }
+                Contents::Cut => place(from, to, None)?,
+                Contents::Different if newer && !record => place(from, to, Some(&mut *aside))?,
                 _ => {}
             }
         }
@@ -350,8 +362,7 @@ pub fn record_app(prefix: &Path, source: &Path, copy: &crate::install::AppCopy, 
     for w in lists(product).into_iter().filter(|w| !in_use.contains(w)) {
         let (Some(from), Some(to)) = (db::win_to_drive(source, &w), db::win_to_prefix(prefix, &w)) else { continue };
         if from.is_file() && to.is_file() && compare(&from, &to)? != Contents::Same {
-            aside.take(&to)?;
-            place(&from, &to)?;
+            place(&from, &to, Some(&mut *aside))?;
         }
     }
 
@@ -453,6 +464,29 @@ mod tests {
         let _ = fs::remove_dir_all(&r);
     }
 
+    // `--suite`: every app changes the record, the kept one is from before all of them.
+    #[test]
+    fn copying_two_apps_keeps_the_record_from_before_both() {
+        let r = root("suite");
+        let (src, prefix) = (r.join("c"), r.join("prefix"));
+        put(&src, &[
+            ("Program Files/Adobe/Adobe Photoshop 2026/Photoshop.exe", "MZ"),
+            ("Program Files/Adobe/Adobe Premiere Pro 2026/Adobe Premiere Pro.exe", "MZ"),
+        ]);
+        crate::hdpimdb::tests::make_db(&src.join(DB), &[record("PHSP", "27.11", PS_NEW), record("PPRO", "26.1", PR_WIN)]);
+        let ours = prefix.join("drive_c").join(DB);
+        crate::hdpimdb::tests::make_db(&ours, &[record("PPRO", "26.3", PR), record("PHSP", "27.8", PS_OLD), record("AUDT", "26.0", &[])]);
+        let first = fs::read(&ours).unwrap();
+        let acq = crate::windows::acquire(Some(&src), None, true).unwrap();
+        crate::install::stage(&crate::output::Emitter::new(true), &prefix, &acq).unwrap();
+        assert_eq!(builds(&prefix), ["AUDT ?", "PHSP 27.11.0.26", "PPRO 26.1.0.1"]);
+        assert_eq!(kept(&prefix).len(), 1);
+        let all = crate::state::dir(&prefix).join("replaced");
+        let saved = all.join(&names(&all)[0]).join("drive_c").join(DB);
+        assert!(fs::read(saved).unwrap() == first, "the record from before the copy");
+        let _ = fs::remove_dir_all(&r);
+    }
+
     #[test]
     fn the_copied_apps_uninstall_list_goes_with_its_record() {
         let r = root("pimx");
@@ -525,6 +559,27 @@ mod tests {
         let _ = fs::remove_dir_all(&r);
     }
 
+    // The disk is full, or the Windows disk has a bad file: the app that worked keeps its file.
+    #[test]
+    fn a_file_that_cannot_be_copied_does_not_take_the_old_one_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = root("unreadable");
+        let (from, to) = (r.join("new.dll"), r.join("drive_c/a.dll"));
+        put(&r, &[("new.dll", "new2"), ("drive_c/a.dll", "old1")]);
+        let mut aside = Aside::new(&r);
+        fs::set_permissions(&from, fs::Permissions::from_mode(0)).unwrap();
+        assert!(place(&from, &to, Some(&mut aside)).is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "old1");
+        assert_eq!((aside.note(), names(to.parent().unwrap())), (None, vec!["a.dll".to_string()]));
+
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o644)).unwrap();
+        place(&from, &to, Some(&mut aside)).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "new2");
+        assert!(aside.note().is_some());
+        assert_eq!(kept(&r), [("drive_c/a.dll".to_string(), "old1".to_string())]);
+        let _ = fs::remove_dir_all(&r);
+    }
+
     // A folder Mud Hut has no list for: an older Mud Hut's copy, or Adobe's own installer.
     #[test]
     fn a_copy_over_an_unlisted_folder_keeps_what_it_replaces() {
@@ -540,6 +595,17 @@ mod tests {
         assert_eq!(fs::read_to_string(there.join("big.bin")).unwrap(), "0123456789", "a cut-off copy is finished");
         assert_eq!(fs::read_to_string(there.join("Plug-ins/mine.8bf")).unwrap(), "mine");
         assert_eq!(kept(&prefix), [(format!("drive_c/{app}/photoshop.exe"), "MZ 27.8".to_string())]);
+
+        // From now on the folder is listed, also the files that were the same but had another time.
+        put(&src.join(app), &[("same.txt", "same")]);
+        put(&there, &[("same.txt", "same")]);
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::open(there.join("same.txt")).unwrap().set_modified(old).unwrap();
+        stage_photoshop(&src, &prefix);
+        put(&src.join(app), &[("same.txt", "next")]);
+        stage_photoshop(&src, &prefix);
+        assert_eq!(fs::read_to_string(there.join("same.txt")).unwrap(), "next");
+        assert_eq!(kept(&prefix).len(), 1, "an unchanged file of the earlier copy is not kept: {:?}", kept(&prefix));
         let _ = fs::remove_dir_all(&r);
     }
 

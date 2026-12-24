@@ -165,9 +165,20 @@ fn plan_items(prefix: &Path, acq: &Acquisition) -> (Vec<PlanItem>, u64) {
 /// apps rely on stays: Adobe's record gets the copied apps added, a shared file is replaced only by
 /// a newer version, and whatever is replaced is kept in `<prefix>/.mudhut/replaced/`.
 pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
+    let mut aside = crate::stage::Aside::new(prefix);
+    let done = stage_items(em, prefix, acq, &mut aside);
+    // Also when the copy stopped: some files can be aside already.
+    if let Some(note) = aside.note() {
+        em.note(&note);
+    }
+    done?;
+    em.progress("copy", 100, "staged");
+    Ok(())
+}
+
+fn stage_items(em: &Emitter, prefix: &Path, acq: &Acquisition, aside: &mut crate::stage::Aside) -> Result<()> {
     let (items, total_bytes) = plan_items(prefix, acq);
     let had_record = prefix.join(crate::hdpimdb::DB_REL).is_file();
-    let mut aside = crate::stage::Aside::new(prefix);
     let mut copied = 0u64;
     let mut last_pct = u8::MAX;
     for it in &items {
@@ -181,9 +192,9 @@ pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
             }
         };
         let others = if acq.apps.iter().any(|a| a.dir == it.src) {
-            crate::stage::copy_app(prefix, &it.src, &it.dst, &mut aside, &mut tick)
+            crate::stage::copy_app(prefix, &it.src, &it.dst, aside, &mut tick)
         } else {
-            crate::stage::copy_shared(&it.src, &it.dst, &mut aside, &mut tick).map(|()| None)
+            crate::stage::copy_shared(&it.src, &it.dst, aside, &mut tick).map(|()| None)
         }
         .with_context(|| format!("copying {}", it.rel))?;
         if let Some((n, first)) = others {
@@ -201,7 +212,7 @@ pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
     }
     if had_record {
         for a in &acq.apps {
-            if let Err(e) = crate::stage::record_app(prefix, &acq.base, a, &mut aside) {
+            if let Err(e) = crate::stage::record_app(prefix, &acq.base, a, aside) {
                 em.note(&format!(
                     "Adobe's record in this prefix was kept as it was, but {} could not be added to it ({e:#}). The app is \
                      installed; its next update adds it.",
@@ -210,10 +221,6 @@ pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
             }
         }
     }
-    if let Some(note) = aside.note() {
-        em.note(&note);
-    }
-    em.progress("copy", 100, "staged");
     Ok(())
 }
 

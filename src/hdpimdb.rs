@@ -8,7 +8,7 @@
 //! Adobe's identity for "the same product" is (SAPCode, BaseVersion); an in-place update keeps
 //! both and moves BuildVersion.
 //!
-//! Read-only, without wine: opened with `immutable=1`, so SQLite takes no lock and writes no
+//! Read without wine, and written only by [`import`]. Reading: opened with `immutable=1`, so SQLite takes no lock and writes no
 //! journal into the prefix. A torn read is possible only while an installer is writing, and the
 //! callers skip the read when one runs in the prefix.
 
