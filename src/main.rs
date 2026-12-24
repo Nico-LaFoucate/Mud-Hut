@@ -14,6 +14,7 @@
 #[macro_use]
 mod output;
 mod busy;
+mod cacheuse;
 mod catalog;
 mod clock;
 mod doctor;

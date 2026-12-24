@@ -152,7 +152,8 @@ pub fn install(
     let in_source = source.is_some_and(|s| product_in(s, &plan, &raw_manifest));
     check_space(prefix, (!in_source).then_some(products.as_path()), &plan)?;
 
-    let roots = stage(em, &ledger, &plan, &raw_manifest, &dep_builds, &cache, source)?;
+    let mut in_use = crate::cacheuse::InUse::default();
+    let roots = stage(em, &ledger, &plan, &raw_manifest, &dep_builds, &cache, source, &mut in_use)?;
 
     // Write the DriverInfo beside the packages (EsdDirectory is relative to it), or for a
     // `--source` into a scratch dir with absolute paths (as offline.rs does for a read-only one).
@@ -180,25 +181,10 @@ pub fn install(
     installed?;
 
     // The downloaded packages are tens of GB and are never read again once installed.
-    // Only OUR cache is removed — never a caller-supplied --source, also when that is a kept
-    // download inside the cache.
+    // Only OUR cache is removed, and only when no other job uses it: never a caller-supplied
+    // --source, also when that is a kept download inside the cache.
     if !keep_download {
-        let theirs = source.and_then(|s| s.canonicalize().ok());
-        let is_theirs = |r: &PathBuf| match (&theirs, r.parent().and_then(|c| c.canonicalize().ok())) {
-            (Some(s), Some(c)) => r.as_path() == source.unwrap_or(s) || s.starts_with(c),
-            _ => false,
-        };
-        let mut ours: Vec<PathBuf> = roots.values().filter(|r| !is_theirs(r)).cloned().collect();
-        ours.sort();
-        ours.dedup();
-        for r in ours {
-            if let Some(cache_dir) = r.parent() {
-                match fs::remove_dir_all(cache_dir) {
-                    Ok(()) => em.note(&format!("removed the download cache {}", cache_dir.display())),
-                    Err(e) => em.note(&format!("could not remove {}: {e}", cache_dir.display())),
-                }
-            }
-        }
+        in_use.remove(em, source);
     }
     Ok(())
 }
@@ -286,11 +272,12 @@ fn dependency_in(source: &Path, sap: &str, base: &str, language: &str) -> bool {
 /// Without a `--source` everything goes to the app's folder in the download cache (`cache`). With
 /// one, a component that is complete there is used from there, and any other is put together in its
 /// own cache folder (fetch_packages copies the packages the source does have, once checked). The
-/// source is only ever read.
+/// source is only ever read. `in_use` keeps the cache folders from being deleted by another job.
 ///
 /// 🚨 `install --source` used to resolve the dependencies from the feed, name them all in the
 /// DriverInfo, and download none of them; a source made by `mudhut download` has no dependency
 /// folders, so HDPIM was told about components that were not there (lab, 2026-10-16).
+#[allow(clippy::too_many_arguments)]
 fn stage(
     em: &Emitter,
     ledger: &Ledger,
@@ -299,13 +286,15 @@ fn stage(
     dep_builds: &[crate::feed::Build],
     cache: &Path,
     source: Option<&Path>,
+    in_use: &mut crate::cacheuse::InUse,
 ) -> Result<BTreeMap<String, PathBuf>> {
     let mut roots = BTreeMap::new();
-    let fetch = |p: &DownloadPlan, raw: &str| -> Result<PathBuf> {
+    let mut fetch = |p: &DownloadPlan, raw: &str| -> Result<PathBuf> {
         let dir = products_in(cache, if source.is_some() { p } else { plan });
         if source.is_some() {
             em.note(&format!("{} is not complete in --source; downloading what is missing into {}", p.sap, dir.display()));
         }
+        let _writing = in_use.begin(em, &dir)?;
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         write_application_json(&dir, &p.sap, raw)?;
         fetch_packages(em, ledger, p, &dir)?;
@@ -514,6 +503,10 @@ pub(crate) fn write_application_json(products: &Path, sap: &str, raw: &str) -> R
     let dir = products.join(sap);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let p = dir.join("Application.json");
+    // Another job's installer may be reading the same file: do not empty it to write it again.
+    if fs::read(&p).is_ok_and(|old| old == raw.as_bytes()) {
+        return Ok(());
+    }
     fs::write(&p, raw).with_context(|| format!("writing {}", p.display()))?;
     Ok(())
 }
@@ -1617,7 +1610,7 @@ mod source_tests {
     }
 
     fn run_stage(raw: &str, d: &Path, src: &Path) -> Result<BTreeMap<String, PathBuf>> {
-        stage(&Emitter::new(true), &ledger(), &plan_of(raw), raw, &[], &d.join("cache"), Some(src))
+        stage(&Emitter::new(true), &ledger(), &plan_of(raw), raw, &[], &d.join("cache"), Some(src), &mut Default::default())
     }
 
     #[test]
@@ -1633,6 +1626,27 @@ mod source_tests {
         let roots = run_stage(&manifest("PHSP", "27.8.0.13", 100), &d, &src).unwrap();
         assert_eq!(roots["PHSP"], src);
         assert!(tree(&src) == before);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_first_of_two_jobs_to_finish_leaves_the_others_packages() {
+        let d = dir("two");
+        let cache = d.join("cache");
+        let raw = manifest("PHSP", "27.11.0.26", 120);
+        let plan = plan_of(&raw);
+        put(&products_in(&cache, &plan), "PHSP", "27.11.0.26", 120); // downloaded already
+        let (em, l) = (Emitter::new(true), ledger());
+        let job = || {
+            let mut in_use = crate::cacheuse::InUse::default();
+            let roots = stage(&em, &l, &plan, &raw, &[], &cache, None, &mut in_use).unwrap();
+            (roots["PHSP"].clone(), in_use)
+        };
+        let ((_, a), (staged, b)) = (job(), job());
+        a.remove(&em, None);
+        assert!(missing_payloads(&plan, &staged).is_empty(), "the second job still needs them");
+        b.remove(&em, None);
+        assert!(!staged.exists());
         let _ = fs::remove_dir_all(&d);
     }
 

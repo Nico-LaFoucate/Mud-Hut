@@ -72,6 +72,8 @@ struct Job {
     extract_bytes: u64,
     roots: BTreeMap<String, PathBuf>,
     adopt_roots: BTreeMap<String, PathBuf>,
+    /// The cache folders in `roots` and `adopt_roots`, kept from other jobs' cleanup.
+    in_use: crate::cacheuse::InUse,
 }
 
 /// The outcome of one app, as the `app_result` event and the terminal result's `apps[]`.
@@ -370,6 +372,7 @@ fn plan_job(
         extract_bytes: 0,
         roots: BTreeMap::new(),
         adopt_roots: BTreeMap::new(),
+        in_use: Default::default(),
     }))
 }
 
@@ -411,6 +414,7 @@ fn resolve_job(ledger: &crate::ledger::Ledger, job: &mut Job) -> Result<()> {
 fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> Result<()> {
     let plan = job.plan.as_ref().expect("resolved");
     let dir = crate::download::cache_products_dir(plan)?;
+    let writing = job.in_use.begin(em, &dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let net = |e: anyhow::Error| -> anyhow::Error {
         if crate::failure::find(&e).is_some() {
@@ -422,9 +426,11 @@ fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> 
     };
     crate::download::write_application_json(&dir, &plan.sap, job.raw_manifest.as_deref().unwrap_or("{}"))?;
     crate::download::fetch_packages(em, ledger, plan, &dir).map_err(net)?;
+    drop(writing);
     job.roots.insert(plan.sap.clone(), dir.clone());
     for (dp, raw) in &job.deps {
         let ddir = crate::download::cache_products_dir(dp)?;
+        let _writing = job.in_use.begin(em, &ddir)?;
         std::fs::create_dir_all(&ddir)?;
         crate::download::write_application_json(&ddir, &dp.sap, raw)?;
         crate::download::fetch_packages(em, ledger, dp, &ddir).map_err(net)?;
@@ -432,6 +438,7 @@ fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> 
     }
     if let Some((ap, araw)) = &job.adopt_plan {
         let adir = crate::download::cache_products_dir(ap)?;
+        let _writing = job.in_use.begin(em, &adir)?;
         std::fs::create_dir_all(&adir)?;
         crate::download::write_application_json(&adir, &ap.sap, araw)?;
         crate::download::fetch_packages(em, ledger, ap, &adir).map_err(net)?;
@@ -800,12 +807,8 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         provisioned = json!(crate::install::provision_quiet(prefix, cfg.as_ref().map(|c| c.wine.as_path())).is_ok());
     }
     if !o.keep_download {
-        for j in &ready {
-            for r in j.roots.values().chain(j.adopt_roots.values()) {
-                if let Some(c) = r.parent() {
-                    let _ = std::fs::remove_dir_all(c);
-                }
-            }
+        for j in ready {
+            j.in_use.remove(em, None);
         }
     }
 
