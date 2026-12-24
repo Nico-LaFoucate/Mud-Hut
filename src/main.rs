@@ -310,6 +310,47 @@ enum Method {
     Offline,
 }
 
+impl Cmd {
+    /// The same command with its relative paths made absolute. Wine refuses a relative
+    /// WINEPREFIX, and Adobe's installer runs in another folder than ours, so a relative
+    /// `--prefix` or `--source` failed only there, after the download. An absolute path stays
+    /// exactly as given; so do the prefixes of `inventory` and `check-updates`, which run no Wine
+    /// and promise to echo them.
+    fn with_absolute_paths(mut self) -> std::io::Result<Cmd> {
+        let fix = |p: &mut PathBuf| -> std::io::Result<()> {
+            if p.is_relative() && !p.as_os_str().is_empty() {
+                *p = std::path::absolute(&*p)?;
+            }
+            Ok(())
+        };
+        let fix_text = |p: &mut String| -> std::io::Result<()> {
+            let mut path = PathBuf::from(&*p);
+            if path.is_relative() {
+                fix(&mut path)?;
+                *p = path.display().to_string();
+            }
+            Ok(())
+        };
+        match &mut self {
+            Cmd::Install(a) => {
+                fix(&mut a.prefix)?;
+                a.source.iter_mut().try_for_each(fix)?;
+            }
+            Cmd::Doctor { prefix: path } | Cmd::Apps { source: path } | Cmd::Download { dest: path, .. } => {
+                path.iter_mut().try_for_each(fix)?;
+            }
+            Cmd::Repair { prefix } | Cmd::Remove { prefix, .. } => fix(prefix)?,
+            Cmd::Update { prefix, source, .. } => {
+                fix_text(prefix)?;
+                source.iter_mut().try_for_each(fix)?;
+            }
+            Cmd::Rollback { prefix, .. } | Cmd::Snapshots { prefix, .. } => fix_text(prefix)?,
+            Cmd::Ledger | Cmd::Accc | Cmd::Inventory { .. } | Cmd::CheckUpdates { .. } => {}
+        }
+        Ok(self)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let em = Emitter::new(cli.json);
@@ -318,7 +359,14 @@ fn main() -> ExitCode {
     // teardown could run (see iso::sweep_stale — nothing runs on SIGKILL).
     iso::sweep_stale();
 
-    let result = match cli.cmd {
+    let cmd = match cli.cmd.with_absolute_paths() {
+        Ok(c) => c,
+        Err(e) => {
+            em.error_with(&format!("cannot tell the current folder: {e}"), &serde_json::Map::new());
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match cmd {
         Cmd::Doctor { prefix } => doctor::run(&em, prefix.as_deref()),
         Cmd::Apps { source } => catalog::cmd_apps(&em, source.as_deref()),
         Cmd::Install(a) => ensure_prefix_dir(&a.prefix, a.dry_run).and_then(|()| match a.method {
@@ -420,6 +468,51 @@ mod tests {
         match Cli::try_parse_from(args).expect("parses").cmd {
             Cmd::Download { allow_unverified, .. } => allow_unverified,
             _ => panic!("not the download command"),
+        }
+    }
+
+    fn absolute(args: &[&str]) -> Cmd {
+        Cli::try_parse_from(args).expect("parses").cmd.with_absolute_paths().unwrap()
+    }
+
+    #[test]
+    fn a_relative_prefix_or_source_becomes_absolute() {
+        let here = std::env::current_dir().unwrap();
+        match absolute(&["mudhut", "install", "photoshop", "--method", "offline", "--source", "PHSP-package", "--prefix", "./ps"]) {
+            Cmd::Install(a) => assert_eq!((a.prefix, a.source), (here.join("ps"), Some(here.join("PHSP-package")))),
+            _ => panic!("install"),
+        }
+        match absolute(&["mudhut", "update", "photoshop", "--prefix", "adobe", "--source", "pkgs"]) {
+            Cmd::Update { prefix, source, .. } => {
+                assert_eq!((prefix, source), (here.join("adobe").display().to_string(), vec![here.join("pkgs")]));
+            }
+            _ => panic!("update"),
+        }
+        match absolute(&["mudhut", "rollback", "--prefix", "adobe"]) {
+            Cmd::Rollback { prefix, .. } => assert_eq!(prefix, here.join("adobe").display().to_string()),
+            _ => panic!("rollback"),
+        }
+        match absolute(&["mudhut", "snapshots", "--prefix", "adobe"]) {
+            Cmd::Snapshots { prefix, .. } => assert_eq!(prefix, here.join("adobe").display().to_string()),
+            _ => panic!("snapshots"),
+        }
+        match absolute(&["mudhut", "remove", "photoshop", "--prefix", "adobe"]) {
+            Cmd::Remove { prefix, .. } => assert_eq!(prefix, here.join("adobe")),
+            _ => panic!("remove"),
+        }
+        match absolute(&["mudhut", "repair", "--prefix", "adobe"]) {
+            Cmd::Repair { prefix } => assert_eq!(prefix, here.join("adobe")),
+            _ => panic!("repair"),
+        }
+        // An absolute path stays exactly as given (Collider matches its events by that spelling),
+        // and so does what the read-only commands echo.
+        match absolute(&["mudhut", "update", "photoshop", "--prefix", "/x//Adobe 2/"]) {
+            Cmd::Update { prefix, .. } => assert_eq!(prefix, "/x//Adobe 2/"),
+            _ => panic!("update"),
+        }
+        match absolute(&["mudhut", "inventory", "--prefix", "adobe"]) {
+            Cmd::Inventory { prefix } => assert_eq!(prefix, vec!["adobe"]),
+            _ => panic!("inventory"),
         }
     }
 

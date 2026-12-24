@@ -1212,6 +1212,7 @@ pub(crate) fn wineserver_wait_bounded(cfg: &Config, prefix: &Path, limit: Durati
 
 /// Map an absolute Linux path to a Wine `Z:` Windows path.
 pub(crate) fn to_z_path(p: &Path) -> String {
+    debug_assert!(p.is_absolute(), "a relative path has no Z: spelling: {}", p.display());
     format!("Z:{}", p.to_string_lossy().replace('/', "\\"))
 }
 
