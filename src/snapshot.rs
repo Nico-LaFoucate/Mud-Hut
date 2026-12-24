@@ -91,10 +91,27 @@ fn meta_path(dir: &Path) -> PathBuf {
 }
 
 pub fn write_meta(dir: &Path, m: &Meta) -> Result<()> {
-    let tmp = dir.join("snapshot.json.part");
-    fs::write(&tmp, serde_json::to_vec_pretty(m)?)?;
-    fs::rename(&tmp, meta_path(dir))?;
-    Ok(())
+    write_whole(&meta_path(dir), &serde_json::to_vec_pretty(m)?)
+}
+
+/// Replace `path` with `bytes` so that it is always whole: written beside it, flushed to the disk,
+/// then renamed over it. A full disk or a power loss leaves the old file.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = path.with_file_name(format!("{}.part", path.file_name().unwrap_or_default().to_string_lossy()));
+    let r = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        if let Ok(m) = fs::metadata(&path) {
+            f.set_permissions(m.permissions())?;
+        }
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r.with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn list(prefix: &Path) -> Vec<(PathBuf, Meta)> {
@@ -555,23 +572,25 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
             }
         }
     }
+    // Every folder is back: free what the failed or replaced version took before the registry is
+    // written (a full disk is a common reason to be here).
+    let _ = fs::remove_dir_all(&trash);
     for h in hives {
         let s = dir.join("hives").join(h);
         if !s.is_file() {
             continue;
         }
-        if *h == "user.reg" {
+        let snap = fs::read(&s).with_context(|| format!("reading the saved {h}"))?;
+        let text = if *h == "user.reg" {
             // Sign-in is never rolled back: keep the Credential Manager sections that are in the
             // prefix now (an account signed in after the snapshot stays signed in).
-            let snap = fs::read(&s).with_context(|| format!("reading the saved {h}"))?;
             let cur = fs::read(prefix.join(h)).unwrap_or_default();
-            let merged = keep_current_sections(&snap, &cur, CREDENTIAL_MANAGER);
-            fs::write(prefix.join(h), merged).with_context(|| format!("restoring {h}"))?;
+            keep_current_sections(&snap, &cur, CREDENTIAL_MANAGER)
         } else {
-            fs::copy(&s, prefix.join(h)).with_context(|| format!("restoring {h}"))?;
-        }
+            snap
+        };
+        write_whole(&prefix.join(h), &text).with_context(|| format!("restoring {h}"))?;
     }
-    let _ = fs::remove_dir_all(&trash);
     meta.state = "rolled-back".into();
     write_meta(dir, meta)?;
     Ok(notes)
@@ -770,6 +789,25 @@ mod tests {
         assert_eq!(fs::read(p.join(caps).join("hdpim.db")).unwrap(), b"old db");
         assert_eq!(meta.state, "rolled-back");
         assert!(!trash.exists());
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_registry_file_that_cannot_be_written_stays_whole() {
+        let p = fixture();
+        let app = "drive_c/Program Files/Adobe/Adobe Audition 2026";
+        let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), scope(&p, app, None, &[])).unwrap();
+        for h in ["system.reg", "user.reg"] {
+            fs::write(p.join(h), b"the registry now").unwrap();
+            // Nothing can be written beside it (what a full disk does to the write).
+            fs::create_dir_all(p.join(format!("{h}.part"))).unwrap();
+            assert!(restore(&p, &dir, &mut meta, &[h]).is_err());
+            assert_eq!(fs::read(p.join(h)).unwrap(), b"the registry now", "{h}");
+            assert!(!crate::state::dir(&p).join("trash").join(&meta.id).exists(), "the space is freed before {h} is written");
+            fs::remove_dir(p.join(format!("{h}.part"))).unwrap();
+            restore(&p, &dir, &mut meta, &[h]).unwrap();
+            assert!(fs::read(p.join(h)).unwrap().starts_with(b"old "), "{h}");
+        }
         let _ = fs::remove_dir_all(&p);
     }
 
