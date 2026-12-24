@@ -498,16 +498,30 @@ pub fn keep_current_sections(saved: &[u8], current: &[u8], prefix: &[u8]) -> Vec
     out
 }
 
+/// `path`, or `path-2`, `path-3`... when something is there already.
+fn free_name(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    let mut n = 1;
+    while fs::symlink_metadata(&p).is_ok() {
+        n += 1;
+        p = path.with_file_name(format!("{}-{n}", path.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    p
+}
+
 /// Put a snapshot back. `hives`: which registry files to restore (an automatic rollback restores
 /// all three; a later, manual one keeps `user.reg`, the user's own settings since the update).
 /// The prefix's wine session must be ended. Consumes the snapshot's trees (they are renamed
 /// into place).
+///
+/// It can be run again after it was cut off or failed: what it moves aside goes to
+/// `.mudhut/trash/<id>/e<entry number>` under a name that is still free, so a second run never
+/// meets the first one's folders there, and entries that are back already are left alone.
 pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let trash = crate::state::dir(prefix).join("trash").join(&meta.id);
     fs::create_dir_all(&trash)?;
-    let mut n = 0usize;
-    for e in &meta.entries {
+    for (i, e) in meta.entries.iter().enumerate() {
         let cur = prefix.join(&e.rel);
         let snap = dir.join("files").join(stored(&e.rel));
         match e.kind.as_str() {
@@ -529,8 +543,7 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
                     continue;
                 }
                 if fs::symlink_metadata(&cur).is_ok() {
-                    n += 1;
-                    let t = trash.join(format!("{n}"));
+                    let t = free_name(&trash.join(format!("e{i}")));
                     fs::rename(&cur, &t).with_context(|| format!("moving aside {}", e.rel))?;
                 }
                 if e.existed {
@@ -729,6 +742,34 @@ mod tests {
         assert_eq!(fs::read(p.join(rel)).unwrap(), b"before");
         assert!(notes.iter().any(|n| n.contains("already restored")), "{notes:?}");
         assert_eq!(meta.state, "rolled-back");
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_restore_that_was_cut_off_can_be_finished() {
+        let p = fixture();
+        let app = "drive_c/Program Files/Adobe/Adobe Audition 2026";
+        let caps = "drive_c/Program Files (x86)/Common Files/Adobe/caps";
+        let (dir, mut meta) = create(&p, "audition", "AUDT", Some("26.3.0.79"), Some("26.5.0.82"), scope(&p, app, None, &[])).unwrap();
+        fs::write(p.join(app).join("Adobe Audition.exe"), b"NEW exe").unwrap();
+        fs::write(p.join(caps).join("hdpim.db"), b"new db").unwrap();
+        // The first run put `caps` back and was then killed. Both spellings of what it moved
+        // aside: today's (by entry) and the one before (counted from 1).
+        let i = meta.entries.iter().position(|e| e.rel == caps).unwrap();
+        let trash = crate::state::dir(&p).join("trash").join(&meta.id);
+        fs::create_dir_all(&trash).unwrap();
+        copy_any(&p.join(caps), &trash.join("1"), false).unwrap();
+        fs::rename(p.join(caps), trash.join(format!("e{i}"))).unwrap();
+        fs::rename(dir.join("files").join(stored(caps)), p.join(caps)).unwrap();
+        // ...and a name the next entries would take is in use as well.
+        for n in 0..meta.entries.len() {
+            fs::create_dir_all(trash.join(format!("e{n}/x"))).unwrap();
+        }
+        restore(&p, &dir, &mut meta, HIVES).unwrap();
+        assert_eq!(fs::read(p.join(app).join("Adobe Audition.exe")).unwrap(), b"old exe");
+        assert_eq!(fs::read(p.join(caps).join("hdpim.db")).unwrap(), b"old db");
+        assert_eq!(meta.state, "rolled-back");
+        assert!(!trash.exists());
         let _ = fs::remove_dir_all(&p);
     }
 
