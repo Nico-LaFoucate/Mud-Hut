@@ -29,6 +29,8 @@ pub struct Acquisition {
     pub item_srcs: Vec<PathBuf>,
     /// App ids being installed (for reporting / the result event).
     pub app_ids: Vec<String>,
+    /// What to tell the user first: which folder is copied, and which others were found.
+    pub notes: Vec<String>,
     /// Human/JSON description of where the bits came from (source path, "Adobe
     /// download", offline package path, ...).
     pub source_desc: String,
@@ -95,6 +97,10 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
         total_bytes as f64 / (1u64 << 30) as f64,
         acq.source_desc,
     ));
+
+    for n in &acq.notes {
+        em.note(n);
+    }
 
     if dry_run {
         for it in &items {
