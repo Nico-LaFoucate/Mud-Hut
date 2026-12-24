@@ -288,7 +288,7 @@ mod tests {
         roots.insert("COCM".to_string(), PathBuf::from("/var/cache/x/products"));
         let p = write_driver_xml_roots(&plan, &xml_dir, &roots, &Request { delete_user_preferences: Some(false) }).unwrap();
         let x = std::fs::read_to_string(&p).unwrap();
-        assert!(p.to_string_lossy().contains(&std::process::id().to_string()), "two jobs in one cache folder: {}", p.display());
+        assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("driver-{}.xml", std::process::id()), "two jobs can share a cache folder");
         assert!(x.contains("<EsdDirectory>./PHSP</EsdDirectory>"), "{x}");
         assert!(x.contains(r"<EsdDirectory>Z:\var\cache\x\products\COCM</EsdDirectory>"), "{x}");
         assert!(x.contains("<EsdDirectory>./CORE</EsdDirectory>"), "unlisted roots stay relative: {x}");
