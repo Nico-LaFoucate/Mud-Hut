@@ -69,7 +69,7 @@ impl Source {
             .named_dirs(app)
             .into_iter()
             .filter_map(|dir| {
-                let exe = app.exe.split('/').try_fold(dir.clone(), |d, c| find_child(&d, c)).filter(|p| p.is_file())?;
+                let exe = find_exe(&dir, app)?;
                 let name = dir.file_name()?.to_string_lossy().to_string();
                 let regular = !name.to_lowercase().contains("(beta)");
                 Some(((regular, crate::inventory::year_of(&name), crate::pe::file_version(&exe), name), dir))
@@ -127,6 +127,11 @@ impl Source {
 
 pub fn folder_name(dir: &Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// The app's program in its folder `dir`, if it is there.
+pub fn find_exe(dir: &Path, app: &App) -> Option<PathBuf> {
+    app.exe.split('/').try_fold(dir.to_path_buf(), |d, c| find_child(&d, c)).filter(|p| p.is_file())
 }
 
 /// Case-insensitive single-level child lookup (Windows trees copied onto a

@@ -19,6 +19,12 @@ use walkdir::WalkDir;
 
 use crate::output::Emitter;
 
+/// One app to copy: its catalog entry and its folder in the source.
+pub struct AppCopy {
+    pub app: crate::catalog::App,
+    pub dir: PathBuf,
+}
+
 /// The product of the `acquire` step: bits on disk, ready to stage into a prefix.
 /// Built by the `windows` method's copy discovery; consumed by [`run`].
 pub struct Acquisition {
@@ -29,6 +35,8 @@ pub struct Acquisition {
     pub item_srcs: Vec<PathBuf>,
     /// App ids being installed (for reporting / the result event).
     pub app_ids: Vec<String>,
+    /// The same apps with their folders. Every other item is shared between Adobe's apps.
+    pub apps: Vec<AppCopy>,
     /// What to tell the user first: which folder is copied, and which others were found.
     pub notes: Vec<String>,
     /// Human/JSON description of where the bits came from (source path, "Adobe
@@ -153,9 +161,13 @@ fn plan_items(prefix: &Path, acq: &Acquisition) -> (Vec<PlanItem>, u64) {
     (items, total_bytes)
 }
 
-/// Copy everything acquired into drive_c, preserving the Windows layout.
+/// Copy everything acquired into drive_c, preserving the Windows layout. What the prefix's other
+/// apps rely on stays: Adobe's record gets the copied apps added, a shared file is replaced only by
+/// a newer version, and whatever is replaced is kept in `<prefix>/.mudhut/replaced/`.
 pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
     let (items, total_bytes) = plan_items(prefix, acq);
+    let had_record = prefix.join(crate::hdpimdb::DB_REL).is_file();
+    let mut aside = crate::stage::Aside::new(prefix);
     let mut copied = 0u64;
     let mut last_pct = u8::MAX;
     for it in &items {
@@ -168,7 +180,32 @@ pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
                 em.progress("copy", p, &it.rel);
             }
         };
-        crate::stage::copy(&it.src, &it.dst, &mut tick).with_context(|| format!("copying {}", it.rel))?;
+        let r = if acq.apps.iter().any(|a| a.dir == it.src) {
+            crate::stage::copy(&it.src, &it.dst, &mut tick)
+        } else {
+            crate::stage::copy_shared(&it.src, &it.dst, &mut aside, &mut tick)
+        };
+        r.with_context(|| format!("copying {}", it.rel))?;
+    }
+    for a in &acq.apps {
+        let dir = crate::stage::dest(prefix, a.dir.strip_prefix(&acq.base).unwrap_or(&a.dir));
+        if crate::source::find_exe(&dir, &a.app).is_none() {
+            bail!("{} is not complete in the prefix: {} is missing from {}", a.app.name, a.app.exe, dir.display());
+        }
+    }
+    if had_record {
+        for a in &acq.apps {
+            if let Err(e) = crate::stage::record_app(prefix, &acq.base, a, &mut aside) {
+                em.note(&format!(
+                    "Adobe's record in this prefix was kept as it was, but {} could not be added to it ({e:#}). The app is \
+                     installed; its next update adds it.",
+                    a.app.name
+                ));
+            }
+        }
+    }
+    if let Some(note) = aside.note() {
+        em.note(&note);
     }
     em.progress("copy", 100, "staged");
     Ok(())

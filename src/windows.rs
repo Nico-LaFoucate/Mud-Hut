@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::catalog::{self, App};
-use crate::install::Acquisition;
+use crate::install::{Acquisition, AppCopy};
 use crate::source::{folder_name, Source};
 
 pub fn acquire(source: Option<&Path>, app: Option<&str>, suite: bool) -> Result<Acquisition> {
@@ -51,12 +51,14 @@ pub fn acquire(source: Option<&Path>, app: Option<&str>, suite: bool) -> Result<
         })
         .collect();
     let app_ids = targets.iter().map(|(a, _)| a.id.to_string()).collect();
+    let apps = targets.into_iter().map(|(app, dir)| AppCopy { app, dir }).collect();
 
     Ok(Acquisition {
         source_desc: base.display().to_string(),
         base,
         item_srcs,
         app_ids,
+        apps,
         notes,
         scratch: None,
     })

@@ -15,6 +15,7 @@
 //!   outlived the Collider window that started it, or one that was cut off.
 //! - `update.log`: every event of the last update, one JSON object per line.
 //! - `logs/`: HDPIM's own logs from updates. `snapshots/`: rollback snapshots.
+//! - `replaced/<time>/`: the files a copy from Windows replaced (`crate::stage::Aside`).
 //!
 //! Inside the prefix on purpose: per prefix by construction (the lesson of 2026-09-18, every
 //! per-app identifier must be per prefix), it moves and is deleted with the prefix, and it sits

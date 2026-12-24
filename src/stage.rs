@@ -3,10 +3,14 @@
 //!
 //! Windows file names ignore case, the prefix's file system does not: a copied folder goes into the
 //! folder the prefix already has under any spelling, never beside it.
+//!
+//! The prefix may hold other Adobe apps. What they share with the copied one (Common Files, ProgramData,
+//! fonts, Adobe's install record) is theirs first: see [`copy_shared`] and [`record_app`].
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -79,6 +83,196 @@ pub fn copy(src: &Path, dst: &Path, tick: &mut dyn FnMut(u64)) -> Result<()> {
     Ok(())
 }
 
+/// Files taken out of the way, kept in `<prefix>/.mudhut/replaced/<time>/` under their path in the
+/// prefix. The folder exists only once something is in it.
+pub struct Aside {
+    prefix: PathBuf,
+    root: Option<PathBuf>,
+    files: usize,
+}
+
+impl Aside {
+    pub fn new(prefix: &Path) -> Aside {
+        Aside { prefix: prefix.to_path_buf(), root: None, files: 0 }
+    }
+
+    /// Where `path` (a file in the prefix) is kept, its folder created.
+    fn slot(&mut self, path: &Path) -> Result<PathBuf> {
+        let root = self.root.get_or_insert_with(|| {
+            let all = crate::state::dir(&self.prefix).join("replaced");
+            let stamp = crate::clock::stamp(crate::clock::now_secs());
+            (1..).map(|n| all.join(if n == 1 { stamp.clone() } else { format!("{stamp}-{n}") })).find(|p| !p.exists()).unwrap()
+        });
+        let to = root.join(path.strip_prefix(&self.prefix).unwrap_or(path));
+        let parent = to.parent().unwrap_or(root);
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        self.files += 1;
+        Ok(to)
+    }
+
+    fn keep_copy(&mut self, path: &Path) -> Result<()> {
+        let to = self.slot(path)?;
+        fs::copy(path, &to).with_context(|| format!("keeping a copy of {}", path.display()))?;
+        Ok(())
+    }
+
+    fn take(&mut self, path: &Path) -> Result<()> {
+        let to = self.slot(path)?;
+        if fs::rename(path, &to).is_err() {
+            // The folder can be a link to another drive.
+            fs::copy(path, &to).and_then(|_| fs::remove_file(path)).with_context(|| format!("moving {} aside", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// What to tell the user, if anything was kept.
+    pub fn note(&self) -> Option<String> {
+        let root = self.root.as_ref()?;
+        Some(format!("{} earlier file(s) were replaced. They are kept in {}", self.files, root.display()))
+    }
+}
+
+/// Copy one file so that `dst` is either the old file or the whole new one.
+fn place(src: &Path, dst: &Path) -> Result<()> {
+    let part = dst.with_file_name(".mudhut-part");
+    let _ = fs::remove_file(&part);
+    fs::copy(src, &part)
+        .and_then(|_| fs::rename(&part, dst))
+        .map_err(|e| {
+            let _ = fs::remove_file(&part);
+            e
+        })
+        .with_context(|| format!("copy {}", src.display()))
+}
+
+#[derive(PartialEq)]
+enum Contents {
+    Same,
+    /// The file is the beginning of the other one: a copy that was cut off.
+    Cut,
+    Different,
+}
+
+/// How the file `dst` compares to `src`. Reads both: two builds of a file often have the same size.
+fn compare(src: &Path, dst: &Path) -> std::io::Result<Contents> {
+    let (want, have) = (fs::metadata(src)?.len(), fs::metadata(dst)?.len());
+    if have > want {
+        return Ok(Contents::Different);
+    }
+    let mut a = fs::File::open(src)?.take(have);
+    let mut b = fs::File::open(dst)?.take(have);
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    let fill = |f: &mut std::io::Take<fs::File>, buf: &mut [u8]| -> std::io::Result<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        Ok(n)
+    };
+    loop {
+        let n = fill(&mut a, &mut x)?;
+        if n != fill(&mut b, &mut y)? || x[..n] != y[..n] {
+            return Ok(Contents::Different);
+        }
+        if n == 0 {
+            return Ok(if have == want { Contents::Same } else { Contents::Cut });
+        }
+    }
+}
+
+/// Copy a folder Adobe's apps share. A file the prefix does not have is added. A file it has stays,
+/// except in a folder whose programs are older than the source's: that folder (and what is below it)
+/// takes the source's files, as an installer on Windows would, and the previous ones go `aside`.
+pub fn copy_shared(src: &Path, dst: &Path, aside: &mut Aside, tick: &mut dyn FnMut(u64)) -> Result<()> {
+    shared_folder(src, dst, false, aside, tick)
+}
+
+fn shared_folder(src: &Path, dst: &Path, newer: bool, aside: &mut Aside, tick: &mut dyn FnMut(u64)) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    let present = Present::of(dst);
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let to = present.target(&entry.file_name());
+        // symlinks and other node types are ignored (Adobe Windows trees have none)
+        if ft.is_dir() {
+            dirs.push((entry.path(), to));
+        } else if ft.is_file() {
+            files.push((entry.path(), to));
+        }
+    }
+
+    let (mut up, mut down) = (false, false);
+    for (from, to) in &files {
+        if let (Some(theirs), Some(ours)) = (crate::pe::file_version(from), crate::pe::file_version(to)) {
+            up |= theirs > ours;
+            down |= theirs < ours;
+        }
+    }
+    let newer = !down && (up || newer);
+
+    for (from, to) in &files {
+        if !to.exists() {
+            place(from, to)?;
+        } else {
+            // Adobe's records describe this prefix, not the Windows machine.
+            let record = to.extension().is_some_and(|e| e.eq_ignore_ascii_case("db"));
+            match compare(from, to).with_context(|| format!("comparing {}", from.display()))? {
+                Contents::Cut => place(from, to)?,
+                Contents::Different if newer && !record => {
+                    aside.take(to)?;
+                    place(from, to)?;
+                }
+                _ => {}
+            }
+        }
+        tick(from.metadata()?.len());
+    }
+    for (from, to) in &dirs {
+        shared_folder(from, to, newer, aside, tick)?;
+    }
+    Ok(())
+}
+
+/// Add a copied app to the record of Adobe installs the prefix already has (hdpim.db): the Windows
+/// machine's rows for this app replace the prefix's rows for it, and the rows of every other app
+/// stay. Its uninstall lists come along. Nothing to do when Windows has no record of the app.
+pub fn record_app(prefix: &Path, source: &Path, copy: &crate::install::AppCopy, aside: &mut Aside) -> Result<()> {
+    use crate::hdpimdb as db;
+    let win = r"C:\Program Files (x86)\Common Files\Adobe\caps\hdpim.db";
+    let Some(theirs) = db::win_to_drive(source, win).filter(|p| p.is_file()) else { return Ok(()) };
+    let ours = prefix.join(db::DB_REL);
+    let (mine, win) = (db::read_file(&ours)?, db::read_file(&theirs)?);
+    let folder = crate::source::folder_name(&copy.dir);
+    let Some(product) = crate::inventory::record_for(Some(&win), copy.app.sap, &folder) else { return Ok(()) };
+    let same_app = |p: &db::Product| {
+        p.sap == product.sap && (crate::inventory::names_folder(p, &folder) || (p.base().is_some() && p.base() == product.base()))
+    };
+    let (stale, others): (Vec<_>, Vec<_>) = mine.products.iter().partition(|p| same_app(p));
+
+    let lists = |p: &db::Product| -> Vec<String> {
+        p.package_meta.values().filter_map(|m| m.get("UninstallPIMX")).map(|w| w.to_lowercase()).collect()
+    };
+    let in_use: Vec<String> = others.iter().flat_map(|p| lists(p)).collect();
+    for w in lists(product).into_iter().filter(|w| !in_use.contains(w)) {
+        let (Some(from), Some(to)) = (db::win_to_drive(source, &w), db::win_to_prefix(prefix, &w)) else { continue };
+        if from.is_file() && to.is_file() && compare(&from, &to)? != Contents::Same {
+            aside.take(&to)?;
+            place(&from, &to)?;
+        }
+    }
+
+    if stale.len() == 1 && stale[0] == product {
+        return Ok(());
+    }
+    aside.keep_copy(&ours)?;
+    db::import(&ours, &theirs, product, &stale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +297,137 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
         v.sort();
         v
+    }
+
+    const DB: &str = "Program Files (x86)/Common Files/Adobe/caps/hdpim.db";
+
+    fn record<'a>(sap: &'a str, codex: &'a str, meta: &'a [(&'a str, &'a str)]) -> (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]) {
+        (sap, codex, meta, &[])
+    }
+
+    const PR: &[(&str, &str)] = &[("BaseVersion", "26.0"), ("BuildVersion", "26.3.0.93"), ("InstallDir", "C:\\Program Files\\Adobe"),
+        ("AppLaunch", "[INSTALLDIR]\\Adobe Premiere Pro 2026\\Adobe Premiere Pro.exe")];
+    const PR_WIN: &[(&str, &str)] = &[("BaseVersion", "26.0"), ("BuildVersion", "26.1.0.1"), ("InstallDir", "C:\\Program Files\\Adobe"),
+        ("AppLaunch", "[INSTALLDIR]\\Adobe Premiere Pro 2026\\Adobe Premiere Pro.exe")];
+    const PS_OLD: &[(&str, &str)] = &[("BaseVersion", "27.0"), ("BuildVersion", "27.8.0.13"), ("InstallDir", "C:\\Program Files\\Adobe\\Adobe Photoshop 2026")];
+    const PS_NEW: &[(&str, &str)] = &[("BaseVersion", "27.0"), ("BuildVersion", "27.11.0.26"), ("InstallDir", "C:\\Program Files\\Adobe\\Adobe Photoshop 2026")];
+
+    fn builds(prefix: &Path) -> Vec<String> {
+        let db = crate::hdpimdb::Db::read(prefix).unwrap().unwrap();
+        let mut v: Vec<String> = db.products.iter().map(|p| format!("{} {}", p.sap, p.build().unwrap_or("?"))).collect();
+        v.sort();
+        v
+    }
+
+    /// Every file under `.mudhut/replaced`, by its path in the prefix.
+    fn kept(prefix: &Path) -> Vec<(String, String)> {
+        let all = crate::state::dir(prefix).join("replaced");
+        let mut v: Vec<(String, String)> = walkdir::WalkDir::new(&all)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| {
+                let rel: PathBuf = e.path().strip_prefix(&all).unwrap().components().skip(1).collect();
+                (rel.display().to_string(), String::from_utf8_lossy(&fs::read(e.path()).unwrap()).into())
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    // Premiere came from Adobe's installer; Photoshop is copied from a Windows PC that has its own Premiere.
+    #[test]
+    fn a_copy_adds_its_app_to_the_prefixs_record_and_keeps_the_others() {
+        let r = root("record");
+        let (src, prefix) = (r.join("c"), r.join("prefix"));
+        put(&src, &[("Program Files/Adobe/Adobe Photoshop 2026/Photoshop.exe", "MZ")]);
+        crate::hdpimdb::tests::make_db(&src.join(DB), &[record("PHSP", "27.11", PS_NEW), record("PPRO", "26.1", PR_WIN)]);
+        let ours = prefix.join("drive_c").join(DB);
+
+        // The prefix's Photoshop row is an older build of the same app: it is replaced.
+        crate::hdpimdb::tests::make_db(&ours, &[record("PPRO", "26.3", PR), record("PHSP", "27.8", PS_OLD)]);
+        assert_eq!(fs::metadata(&ours).unwrap().len(), fs::metadata(src.join(DB)).unwrap().len(), "same size, the silent case");
+        stage_photoshop(&src, &prefix);
+        assert_eq!(builds(&prefix), ["PHSP 27.11.0.26", "PPRO 26.3.0.93"]);
+        assert_eq!(kept(&prefix).len(), 1, "the previous record is kept: {:?}", kept(&prefix));
+        assert!(kept(&prefix)[0].0.ends_with("caps/hdpim.db"));
+        assert_eq!(names(ours.parent().unwrap()), ["hdpim.db"], "no journal left");
+
+        // The same copy again changes nothing.
+        stage_photoshop(&src, &prefix);
+        assert_eq!(kept(&prefix).len(), 1);
+
+        // A record Mud Hut cannot read is left alone, and the copy still succeeds.
+        fs::write(&ours, "not a database").unwrap();
+        stage_photoshop(&src, &prefix);
+        assert_eq!(fs::read_to_string(&ours).unwrap(), "not a database");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn the_copied_apps_uninstall_list_goes_with_its_record() {
+        let r = root("pimx");
+        let (src, prefix) = (r.join("c"), r.join("prefix"));
+        let list = "Program Files (x86)/Common Files/Adobe/Installers/uninstallXml/PHSP.pimx";
+        let win = "C:\\Program Files (x86)\\Common Files\\Adobe\\Installers\\uninstallXml\\PHSP.pimx";
+        put(&src, &[("Program Files/Adobe/Adobe Photoshop 2026/Photoshop.exe", "MZ"), (list, "new list")]);
+        put(&prefix.join("drive_c"), &[(list, "old list")]);
+        for (db, codex, meta) in [(src.join(DB), "27.11", PS_NEW), (prefix.join("drive_c").join(DB), "27.8", PS_OLD)] {
+            crate::hdpimdb::tests::make_db(&db, &[record("PHSP", codex, meta)]);
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute("INSERT INTO package_installation_meta_info VALUES ('PHSP', ?1, '64-bit', 'Core', '1', 'UninstallPIMX', ?2)", [codex, win])
+                .unwrap();
+        }
+        stage_photoshop(&src, &prefix);
+        assert_eq!(fs::read_to_string(prefix.join("drive_c").join(list)).unwrap(), "new list");
+        assert!(kept(&prefix).iter().any(|(p, t)| p.ends_with("PHSP.pimx") && t == "old list"));
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn shared_files_change_only_for_newer_programs() {
+        let r = root("shared");
+        let (src, prefix) = (r.join("c"), r.join("prefix"));
+        let c = prefix.join("drive_c");
+        let common = "Program Files/Common Files/Adobe";
+        put(&src, &[("Program Files/Adobe/Adobe Photoshop 2026/Photoshop.exe", "MZ")]);
+        let exe = |base: &Path, rel: &str, version: [u16; 4], tail: &str| {
+            let p = base.join(common).join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut b = crate::pe::tests::pe_with_version(version);
+            b.extend(tail.as_bytes());
+            fs::write(p, b).unwrap();
+        };
+        // Older in the source: everything stays. Newer: the folder moves up as a whole.
+        exe(&src, "Older/lib.dll", [1, 0, 0, 0], "");
+        exe(&c, "Older/lib.dll", [2, 0, 0, 0], "");
+        exe(&src, "Newer/lib.dll", [27, 9, 0, 0], "");
+        exe(&c, "Newer/lib.dll", [27, 8, 0, 0], "");
+        put(&src.join(common), &[
+            ("Older/notes.txt", "from 1"), ("Older/extra.txt", "extra"),
+            ("Newer/js/app.js", "from 27.9"), ("Newer/pim.db", "windows"),
+            ("Presets/list.xml", "windows"), ("Cut/data.bin", "0123456789"),
+        ]);
+        put(&c.join(common), &[
+            ("Older/notes.txt", "from 2"),
+            ("Newer/js/app.js", "from 27.8"), ("Newer/pim.db", "prefix"),
+            ("Presets/list.xml", "prefix"), ("Cut/data.bin", "01234"),
+        ]);
+        stage_photoshop(&src, &prefix);
+        let text = |rel: &str| fs::read_to_string(c.join(common).join(rel)).unwrap();
+        let version = |rel: &str| crate::pe::file_version(&c.join(common).join(rel)).unwrap();
+        assert_eq!(version("Older/lib.dll"), [2, 0, 0, 0]);
+        assert_eq!(text("Older/notes.txt"), "from 2");
+        assert_eq!(text("Older/extra.txt"), "extra", "a file the prefix lacks is added");
+        assert_eq!(version("Newer/lib.dll"), [27, 9, 0, 0]);
+        assert_eq!(text("Newer/js/app.js"), "from 27.9");
+        assert_eq!(text("Newer/pim.db"), "prefix", "Adobe's record of what is in this prefix");
+        assert_eq!(text("Presets/list.xml"), "prefix");
+        assert_eq!(text("Cut/data.bin"), "0123456789", "a cut-off copy is finished");
+        let kept: Vec<String> = kept(&prefix).into_iter().map(|(p, _)| p.rsplit('/').next().unwrap().to_string()).collect();
+        assert_eq!(kept, ["app.js", "lib.dll"]);
+        let _ = fs::remove_dir_all(&r);
     }
 
     fn stage_photoshop(source: &Path, prefix: &Path) {

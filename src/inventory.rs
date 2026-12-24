@@ -198,18 +198,19 @@ pub fn uninstall_keys(system_reg: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// The record (if any) whose launch path names this app folder. Matched on the folder name, not
-/// the drive: a Windows install on D: still names "Adobe Premiere Pro 2026".
-fn record_for<'a>(db: Option<&'a Db>, sap: &str, dir_name: &str) -> Option<&'a Product> {
-    let db = db?;
+/// Whether this record's launch path names the app folder `dir_name`. Matched on the folder name,
+/// not the drive: a Windows install on D: still names "Adobe Premiere Pro 2026".
+pub fn names_folder(p: &Product, dir_name: &str) -> bool {
     let want = dir_name.to_ascii_lowercase();
-    let names = |p: &Product| -> bool {
-        [p.app_launch(), p.meta.get("AMTConfig.path").cloned(), p.install_dir().map(str::to_string)]
-            .into_iter()
-            .flatten()
-            .any(|s| s.replace('/', "\\").split('\\').any(|c| c.to_ascii_lowercase() == want))
-    };
-    db.products.iter().filter(|p| p.sap == sap && names(p)).max_by(|a, b| {
+    [p.app_launch(), p.meta.get("AMTConfig.path").cloned(), p.install_dir().map(str::to_string)]
+        .into_iter()
+        .flatten()
+        .any(|s| s.replace('/', "\\").split('\\').any(|c| c.to_ascii_lowercase() == want))
+}
+
+/// The record (if any) of the app in this folder.
+pub fn record_for<'a>(db: Option<&'a Db>, sap: &str, dir_name: &str) -> Option<&'a Product> {
+    db?.products.iter().filter(|p| p.sap == sap && names_folder(p, dir_name)).max_by(|a, b| {
         crate::version::cmp(a.build().unwrap_or(&a.codex), b.build().unwrap_or(&b.codex))
     })
 }
