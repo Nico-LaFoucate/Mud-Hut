@@ -8,7 +8,8 @@
 //!
 //! Matching against what Adobe offers for the app (the `[installLanguage]==xx_YY` conditions in
 //! its manifest): the exact locale; else the same language in another region, preferring the
-//! language's home region (de_AT -> de_DE, pt_PT -> pt_BR when there is no pt_PT); else en_US.
+//! language's home region (de_AT -> de_DE, pt_PT -> pt_BR when there is no pt_PT) or the one
+//! `nearest` names (en_AU -> en_GB); else en_US.
 //! ⚠️ The region fallback is OUR rule, not something read out of Creative Cloud.
 
 use anyhow::{bail, Result};
@@ -75,6 +76,19 @@ fn normalize(s: &str) -> Option<String> {
     })
 }
 
+/// The locales to try first for a desktop language Adobe does not list, where the language's home
+/// region does not say it. Adobe's own names: en_US is "English (North America)", en_GB "English
+/// (International)"; en_AE and en_IL are the editions for Arabic and Hebrew text.
+fn nearest(desktop: &str) -> &'static [&'static str] {
+    match desktop.split_once('_').unwrap_or((desktop, "")) {
+        ("en", "" | "CA" | "PH") => &["en_US", "en_GB"],
+        ("en", _) => &["en_GB", "en_US"],
+        ("zh", "HK" | "MO") => &["zh_TW"],
+        ("nn" | "no", _) => &["nb_NO"],
+        _ => &[],
+    }
+}
+
 /// The locale to install, and a sentence saying why (for the log and `--json` output).
 pub fn choose(requested: Option<&str>, desktop: Option<&str>, available: &[String]) -> Result<(String, String)> {
     let all: Vec<String>;
@@ -97,9 +111,15 @@ pub fn choose(requested: Option<&str>, desktop: Option<&str>, available: &[Strin
         }
         let lang = d.split('_').next().unwrap_or(d);
         let home = format!("{lang}_{}", lang.to_ascii_uppercase());
+        let near = nearest(d);
         let same: Vec<&String> = available.iter().filter(|a| a.split('_').next() == Some(lang)).collect();
-        if let Some(pick) = same.iter().find(|a| ***a == home).or(same.first()) {
-            return Ok(((*pick).clone(), format!("{pick} (closest to the desktop language {d})")));
+        let pick = near
+            .iter()
+            .chain([&home.as_str()])
+            .find_map(|n| available.iter().find(|a| a == n))
+            .or(same.first().copied());
+        if let Some(pick) = pick {
+            return Ok((pick.clone(), format!("{pick} (closest to the desktop language {d})")));
         }
     }
     let why = match desktop {
@@ -156,6 +176,20 @@ mod tests {
         assert_eq!(choose(None, None, &a).unwrap().0, "en_US");
         assert_eq!(choose(Some("fr_FR"), Some("de_DE"), &a).unwrap().0, "fr_FR");
         assert!(choose(Some("xx_XX"), None, &a).is_err());
+        // Not the first in Adobe's alphabetical list (en_AE), nor the other script (zh_CN).
+        for d in ["en_AU", "en_NZ", "en_IE", "en_IN", "en_ZA"] {
+            assert_eq!(choose(None, Some(d), &[]).unwrap().0, "en_GB", "{d}");
+        }
+        for d in ["en", "en_CA", "en_PH"] {
+            assert_eq!(choose(None, Some(d), &[]).unwrap().0, "en_US", "{d}");
+        }
+        assert_eq!(choose(None, Some("en_AE"), &[]).unwrap().0, "en_AE");
+        assert_eq!(choose(None, Some("en_AU"), &langs(&["de_DE", "en_AE", "en_US"])).unwrap().0, "en_US");
+        assert_eq!(choose(None, Some("zh_HK"), &[]).unwrap().0, "zh_TW");
+        assert_eq!(choose(None, Some("zh_MO"), &[]).unwrap().0, "zh_TW");
+        assert_eq!(choose(None, Some("zh_SG"), &[]).unwrap().0, "zh_CN");
+        assert_eq!(choose(None, Some("nn_NO"), &[]).unwrap().0, "nb_NO");
+        assert_eq!(choose(None, Some("no_NO"), &[]).unwrap().0, "nb_NO");
         // One package carries every language (Audition): Adobe's own list applies.
         assert_eq!(choose(None, Some("de_AT"), &[]).unwrap().0, "de_DE");
         assert_eq!(choose(Some("ja_JP"), None, &[]).unwrap().0, "ja_JP");
