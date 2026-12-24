@@ -147,7 +147,7 @@ pub(crate) fn quiesce(em: &Emitter, prefix: &Path) -> Result<()> {
         return Ok(());
     }
     if !b.helpers.is_empty() {
-        em.note(&format!("closing Adobe's background helpers ({})", b.helpers.join(", ")));
+        em.note(&format!("closing background helpers ({})", b.helpers.join(", ")));
         let _ = std::process::Command::new("neutron")
             .args(["--json", "teardown", "--prefix"])
             .arg(prefix)
