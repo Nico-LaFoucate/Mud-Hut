@@ -319,11 +319,15 @@ impl Cmd {
     /// WINEPREFIX, and Adobe's installer runs in another folder than ours, so a relative
     /// `--prefix` or `--source` failed only there, after the download. An absolute path stays
     /// exactly as given; so do the prefixes of `inventory` and `check-updates`, which run no Wine
-    /// and promise to echo them.
+    /// and promise to echo them. `--prefix=~/ps` arrives with the `~` in it (the shell leaves it
+    /// alone there); it means the home folder, as it does to `neutron`, not a folder named `~` here.
     fn with_absolute_paths(mut self) -> std::io::Result<Cmd> {
         let fix = |p: &mut PathBuf| -> std::io::Result<()> {
             if p.is_relative() && !p.as_os_str().is_empty() {
-                *p = std::path::absolute(&*p)?;
+                *p = match (p.strip_prefix("~"), std::env::var_os("HOME")) {
+                    (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+                    _ => std::path::absolute(&*p)?,
+                };
             }
             Ok(())
         };
@@ -524,6 +528,12 @@ mod tests {
         match absolute(&["mudhut", "repair", "--prefix", "adobe"]) {
             Cmd::Repair { prefix } => assert_eq!(prefix, here.join("adobe")),
             _ => panic!("repair"),
+        }
+        // A `~` the shell did not expand is the home folder, never a new folder named `~`.
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        match absolute(&["mudhut", "install", "photoshop", "--prefix=~/ps", "--source=./~/pkgs"]) {
+            Cmd::Install(a) => assert_eq!((a.prefix, a.source), (home.join("ps"), Some(here.join("~/pkgs")))),
+            _ => panic!("install"),
         }
         // An absolute path stays exactly as given (Collider matches its events by that spelling),
         // and so does what the read-only commands echo.
