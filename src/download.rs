@@ -127,6 +127,8 @@ pub fn install(
     // taken (and its apps must be closed) only once it is done: the apps stay usable meanwhile.
     let mut lock = crate::state::job_lock(prefix, "install")?;
     em.event(&serde_json::json!({"event": "prefix_lock", "held": false}), "");
+    crate::update::finish_cut_off(em, prefix, &mut lock)?;
+    lock.release_prefix();
     // Say what is running, as an update does: `neutron launch` names the job from this record while
     // the prefix is held ("being installed", not "being updated"), and Collider shows it after a restart.
     let mut st = crate::state::read_state(prefix);

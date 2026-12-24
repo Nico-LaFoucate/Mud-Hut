@@ -159,13 +159,17 @@ pub fn cmd_remove(em: &Emitter, app: &str, prefix: &Path, version: Option<&str>,
         Failure::new("unknown-app", EX_FAIL, format!("unknown app {app:?} (`mudhut apps` lists them)"))
     })?;
     let name = cat.name.trim_end_matches(" (experimental)").to_string();
-    let db = crate::hdpimdb::Db::read(prefix)?.unwrap_or(crate::hdpimdb::Db { products: vec![] });
-    let records: Vec<Target> = db.products_for(cat.sap).into_iter().map(Target::from).collect();
-    let copies: Vec<crate::inventory::InstalledApp> = crate::inventory::inventory(&prefix.display().to_string())
-        .map(|inv| inv.apps.into_iter().filter(|a| a.id == cat.id && a.managed_by == crate::inventory::Managed::AdoptNeeded).collect())
-        .unwrap_or_default();
-    let target = choose(&cat, &name, &records, &copies, version)?;
-    let what = json!({"version": target.build, "codex": target.product.codex, "year": target.year, "dir": target.dir});
+    let find = || -> Result<(Target, Value)> {
+        let db = crate::hdpimdb::Db::read(prefix)?.unwrap_or(crate::hdpimdb::Db { products: vec![] });
+        let records: Vec<Target> = db.products_for(cat.sap).into_iter().map(Target::from).collect();
+        let copies: Vec<crate::inventory::InstalledApp> = crate::inventory::inventory(&prefix.display().to_string())
+            .map(|inv| inv.apps.into_iter().filter(|a| a.id == cat.id && a.managed_by == crate::inventory::Managed::AdoptNeeded).collect())
+            .unwrap_or_default();
+        let t = choose(&cat, &name, &records, &copies, version)?;
+        let what = json!({"version": t.build, "codex": t.product.codex, "year": t.year, "dir": t.dir});
+        Ok((t, what))
+    };
+    let (mut target, mut what) = find()?;
     if dry_run {
         em.result(&json!({"ok": true, "dry_run": true, "app": cat.id, "prefix": prefix, "would_remove": what,
                           "settings_kept": true}));
@@ -177,8 +181,11 @@ pub fn cmd_remove(em: &Emitter, app: &str, prefix: &Path, version: Option<&str>,
 
     // Held as install and update hold it: `neutron launch` refuses meanwhile, and no other Mud Hut
     // job runs in the prefix. Then every Adobe app closed and the session ended (update's rule).
-    let _lock = crate::state::lock(prefix, "remove")?;
+    let mut lock = crate::state::lock(prefix, "remove")?;
     crate::update::quiesce(em, prefix)?;
+    if crate::update::finish_cut_off(em, prefix, &mut lock)? {
+        (target, what) = find()?;
+    }
     let cfg = crate::hdpim::discover(&crate::download::repo_tools_dir()?, crate::download::accc_packages_dir(em)?, Some(prefix))?;
     em.progress("remove", 20, &format!("removing {name} {} with Adobe's uninstaller (your settings stay)", target.label()));
     crate::download::uninstall_product(em, &cfg, prefix, &cat, &name, &target.product)?;

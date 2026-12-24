@@ -128,8 +128,9 @@ pub(crate) fn cmd_repair(em: &Emitter, prefix: &Path) -> Result<()> {
     }
     // Hold the prefix as install and update do: `neutron launch` refuses meanwhile, and a repair
     // cannot run in the middle of another Mud Hut job.
-    let _lock = state::lock(prefix, "repair")?;
+    let mut lock = state::lock(prefix, "repair")?;
     quiesce(em, prefix)?;
+    finish_cut_off(em, prefix, &mut lock)?;
     let cfg = crate::hdpim::discover(&crate::download::repo_tools_dir()?, crate::download::accc_packages_dir(em)?, Some(prefix))?;
     crate::hdpim::seed_runtime(em, &cfg, prefix)?;
     em.result(&json!({ "ok": true, "prefix": prefix, "repaired": ["desktop-components"] }));
@@ -513,6 +514,71 @@ fn auto_rollback(em: &Emitter, prefix: &Path, dir: &Path, meta: &mut crate::snap
     Ok(notes)
 }
 
+/// The first step of every job that changes a prefix: settle an update that was cut off (power loss,
+/// a killed process) or a rollback that failed. Its copy is put back when the prefix is still as
+/// that left it, and used up when the update had finished after all. When other Adobe apps were
+/// installed or updated since, everything stays as it is and the user is told: putting the copy
+/// back would take their records away. The caller holds the job lock; the prefix lock is taken here
+/// when something is put back (and stays held). True when a version was put back.
+pub(crate) fn finish_cut_off(em: &Emitter, prefix: &Path, lock: &mut state::Lock) -> Result<bool> {
+    use crate::snapshot::CutOff;
+    crate::snapshot::note_cut_off(prefix);
+    let mut put_back = false;
+    for (dir, mut meta) in crate::snapshot::list(prefix).into_iter().filter(|(_, m)| m.unfinished()).rev() {
+        let name = name_of(&meta.app);
+        let stays = |why: String| format!("The last update of {name} stopped before it finished, and {why}. If {name} does not open, install it again. The copy of the earlier version is kept in {}.", dir.display());
+        let (state, message) = match crate::snapshot::cut_off(prefix, &dir, &meta) {
+            CutOff::Finished(state) => {
+                meta.state = state.into();
+                crate::snapshot::write_meta(&dir, &meta)?;
+                em.note(&format!("The last update of {name} had finished."));
+                ("updated", String::new())
+            }
+            CutOff::Changed(since) => ("incomplete", stays(format!("{} since, so the earlier version was not put back", crate::busy::name_list(&since)))),
+            CutOff::PutBack => {
+                if !lock.take_prefix(prefix, "update")? {
+                    return Err(state::already_running(prefix));
+                }
+                em.note(&format!("The last update of {name} stopped before it finished; putting back how it was first."));
+                quiesce(em, prefix)?;
+                match crate::snapshot::restore(prefix, &dir, &mut meta, When::Later) {
+                    Ok(notes) => {
+                        put_back = true;
+                        notes.iter().for_each(|n| em.note(n));
+                        ("rolled_back", "An update that stopped before it finished was undone.".to_string())
+                    }
+                    Err(e) if crate::failure::find(&e).is_some_and(|f| f.code == "snapshot-linked") => ("incomplete", stays("the earlier version cannot be put back, because its folder is a link".into())),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let mut st = state::read_state(prefix);
+        // Its own record, if it is still there, is settled with it.
+        if st.in_progress.as_ref().is_some_and(|p| p.command != "install") {
+            st.in_progress = None;
+        }
+        if state == "incomplete" {
+            em.note(&message);
+        }
+        if st.last_update.as_ref().map(|l| &l.message) != Some(&message) || state != "incomplete" {
+            let lu = state::LastUpdate {
+                ok: state == "updated",
+                app: meta.app.clone(),
+                state: state.into(),
+                message,
+                at: crate::clock::now(),
+                from: meta.from.clone(),
+                to: meta.to.clone(),
+                log: None,
+            };
+            st.history.push(lu.clone());
+            st.last_update = Some(lu);
+        }
+        let _ = state::write_state(prefix, &st);
+    }
+    Ok(put_back)
+}
+
 pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     let prefix_s = o.prefix.clone();
     let prefix = Path::new(&prefix_s);
@@ -567,36 +633,11 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         .into());
     }
 
-    // An update that was cut off (power loss, a killed process) left its snapshot in
-    // "pre-update", and a rollback that failed or was cut off in "rollback-failed": put it back
-    // before anything else.
+    // What an earlier run left half-way comes before anything else.
     if let Some(l) = lock.as_mut() {
-        let cut: Vec<_> = crate::snapshot::list(prefix).into_iter().filter(|(_, m)| m.unfinished()).rev().collect();
-        if !cut.is_empty() && !l.take_prefix(prefix, "update")? {
-            return Err(state::already_running(prefix));
-        }
-        for (dir, mut meta) in cut {
-            em.note(&format!("The last update of {} stopped before it finished; putting back how it was first.", name_of(&meta.app)));
-            quiesce(em, prefix)?;
-            for n in crate::snapshot::restore(prefix, &dir, &mut meta, When::Later)? {
-                em.note(&n);
-            }
-            st.in_progress = None;
-            let lu = state::LastUpdate {
-                ok: false,
-                app: meta.app.clone(),
-                state: "rolled_back".into(),
-                message: "An update that stopped before it finished was undone.".into(),
-                at: crate::clock::now(),
-                from: meta.from.clone(),
-                to: meta.to.clone(),
-                log: None,
-            };
-            st.history.push(lu.clone());
-            st.last_update = Some(lu);
-            let _ = state::write_state(prefix, &st);
-        }
+        finish_cut_off(em, prefix, l)?;
         l.release_prefix();
+        st = state::read_state(prefix);
     }
 
     // Plan.
@@ -1095,6 +1136,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(p.join("drive_c/Program Files/Adobe/Adobe After Effects 2026")).unwrap();
         p
+    }
+
+    #[test]
+    fn an_update_that_was_cut_off_is_put_back_only_while_that_is_right() {
+        let record = |p: &Path, rows: &[(&str, &str)]| {
+            let metas: Vec<[(&str, &str); 2]> = rows.iter().map(|(_, b)| [("BaseVersion", "26.0"), ("BuildVersion", *b)]).collect();
+            let rows: Vec<_> = rows.iter().zip(&metas).map(|((sap, b), m)| (*sap, *b, &m[..], &[][..])).collect();
+            crate::hdpimdb::tests::make_db(&p.join(crate::hdpimdb::DB_REL), &rows);
+        };
+        let (old, new) = (("AEFT", "26.3.0.87"), ("AEFT", "26.5.0.89"));
+        let rel = "drive_c/Program Files/Adobe/Adobe After Effects 2026";
+        for (case, now, result) in [
+            // Cut off half-way, nothing since: the earlier version comes back.
+            ("half", vec![old], ("rolled-back", "rolled_back", "old exe")),
+            // It had finished; only its last note is missing.
+            ("finished", vec![new, ("PPRO", "26.5.2.5")], ("committed", "updated", "new exe")),
+            // An app was installed since: its record stays.
+            ("since", vec![old, ("PPRO", "26.5.2.5")], ("pre-update", "incomplete", "new exe")),
+        ] {
+            let p = temp_prefix(case);
+            let exe = p.join(rel).join("Support Files/AfterFX.exe");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, b"old exe").unwrap();
+            record(&p, &[old]);
+            crate::snapshot::create(&p, "aftereffects", "AEFT", Some(old.1), Some(new.1), crate::snapshot::scope(&p, rel, None, &[])).unwrap();
+            std::fs::write(&exe, b"new exe").unwrap();
+            record(&p, &now);
+            let st = state::State { in_progress: Some(state::InProgress { command: "update".into(), ..Default::default() }), ..Default::default() };
+            state::write_state(&p, &st).unwrap();
+            let mut lock = state::job_lock(&p, "install").unwrap();
+            let em = Emitter::new(true);
+            assert_eq!(finish_cut_off(&em, &p, &mut lock).unwrap(), case == "half", "{case}");
+            finish_cut_off(&em, &p, &mut lock).unwrap(); // the next job finds it settled
+            let st = state::read_state(&p);
+            let last = st.last_update.unwrap();
+            assert_eq!((crate::snapshot::list(&p)[0].1.state.as_str(), last.state.as_str()), (result.0, result.1), "{case}");
+            assert_eq!(std::fs::read(&exe).unwrap(), result.2.as_bytes(), "{case}");
+            assert!(st.in_progress.is_none() && st.history.len() == 1, "{case}");
+            if case == "since" {
+                assert!(last.message.contains("Premiere Pro 26.5.2 was installed since"), "{}", last.message);
+                let db = crate::hdpimdb::Db::read(&p).unwrap().unwrap();
+                assert!(db.product("PPRO", "26.0").is_some());
+                // The next update of the app that finishes makes that copy useless.
+                std::thread::sleep(Duration::from_millis(1100));
+                let (d, mut m) = crate::snapshot::create(&p, "aftereffects", "AEFT", Some(old.1), Some(new.1), vec![]).unwrap();
+                crate::snapshot::commit(&p, &d, &mut m).unwrap();
+                assert_eq!(crate::snapshot::prune(&p, Some("aftereffects"), 1, Some(&m.id)).len(), 1);
+            }
+            drop(lock);
+            let _ = std::fs::remove_dir_all(&p);
+        }
     }
 
     #[test]

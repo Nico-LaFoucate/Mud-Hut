@@ -1015,6 +1015,43 @@ pub fn changed_since(prefix: &Path, dir: &Path, meta: &Meta) -> Vec<String> {
     out
 }
 
+/// What to do with an unfinished copy ([`Meta::unfinished`]) before the prefix is changed again.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CutOff {
+    /// The prefix is as the update left it: put the copy back.
+    PutBack,
+    /// The app is at the update's version or a later one after all, with this state for the copy.
+    Finished(&'static str),
+    /// Other Adobe apps changed since (see [`changed_since`]): putting it back would damage them.
+    Changed(Vec<String>),
+}
+
+pub fn cut_off(prefix: &Path, dir: &Path, meta: &Meta) -> CutOff {
+    // A restore that was cut off: did it move anything, and did it get as far as Adobe's record?
+    let begun = fs::read_dir(crate::state::dir(prefix).join("trash").join(&meta.id)).is_ok_and(|mut d| d.next().is_some());
+    let record_back = meta.entries.iter().any(|e| {
+        e.existed && is_record(e) && e.rel.to_ascii_lowercase().ends_with("/caps") && fs::symlink_metadata(dir.join("files").join(stored(&e.rel))).is_err()
+    });
+    if (record_back || !begun) && has_new_version(prefix, meta) {
+        return CutOff::Finished(if record_back { "rolled-back" } else { "committed" });
+    }
+    match changed_since(prefix, dir, meta) {
+        since if since.is_empty() => CutOff::PutBack,
+        since => CutOff::Changed(since),
+    }
+}
+
+/// Adobe's record has the app at `meta.to` or later (it is written last), and its program file agrees.
+fn has_new_version(prefix: &Path, meta: &Meta) -> bool {
+    let (Some(to), Some(cat), Ok(Some(db))) = (&meta.to, crate::catalog::find(&meta.app), Db::read(prefix)) else { return false };
+    db.products.iter().filter(|p| is_own(meta, p)).any(|p| {
+        let build = p.build().unwrap_or(&p.codex);
+        let exe = p.base().and_then(|b| crate::hdpim::installed_exe_for(prefix, &cat, &p.sap, b));
+        crate::version::cmp(build, to).is_ge()
+            && exe.is_some_and(|x| crate::pe::file_version_string(&x).is_none_or(|v| crate::version::key(&v).get(..2) == crate::version::key(build).get(..2)))
+    })
+}
+
 /// Refuse a rollback that would undo more than its own update.
 pub fn check_unchanged(prefix: &Path, dir: &Path, meta: &Meta) -> Result<()> {
     let since = changed_since(prefix, dir, meta);
@@ -1057,16 +1094,19 @@ pub fn check_order(prefix: &Path, meta: &Meta) -> Result<()> {
 
 /// Delete snapshots: of `app`'s older committed ones (after a successful update), or all
 /// committed/rolled-back ones beyond the newest `keep` per app (`snapshots --prune`). An
-/// unfinished one (its update was cut off, or putting it back failed) is never pruned. Returns
-/// what was removed.
+/// unfinished one (its update was cut off, or putting it back failed) is never pruned, except by a
+/// later update of the same yearly version that finished (`except`). Returns what was removed.
 pub fn prune(prefix: &Path, app: Option<&str>, keep: usize, except: Option<&str>) -> Vec<String> {
     let mut removed = Vec::new();
     let all = list(prefix);
     let mut apps: Vec<String> = all.iter().map(|(_, m)| m.app.clone()).collect();
     apps.sort();
     apps.dedup();
+    let done = all.iter().map(|(_, m)| m).find(|m| Some(m.id.as_str()) == except && !m.unfinished());
+    let major = |m: &Meta| m.to.as_deref().map(crate::version::major);
+    let outdated = |m: &Meta| done.is_some_and(|d| d.sap == m.sap && major(d) == major(m) && d.created_secs > m.created_secs);
     for a in apps.iter().filter(|a| app.map(|x| x == a.as_str()).unwrap_or(true)) {
-        let mine: Vec<&(PathBuf, Meta)> = all.iter().filter(|(_, m)| &m.app == a && !m.unfinished() && m.state != "creating").collect();
+        let mine: Vec<&(PathBuf, Meta)> = all.iter().filter(|(_, m)| &m.app == a && (!m.unfinished() || outdated(m)) && m.state != "creating").collect();
         let n = mine.len();
         for (d, m) in mine.into_iter().take(n.saturating_sub(keep)) {
             if Some(m.id.as_str()) == except {
