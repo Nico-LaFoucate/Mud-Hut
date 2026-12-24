@@ -72,7 +72,9 @@ impl Source {
                 let exe = find_exe(&dir, app)?;
                 let name = dir.file_name()?.to_string_lossy().to_string();
                 let regular = !name.to_lowercase().contains("(beta)");
-                Some(((regular, crate::inventory::year_of(&name), crate::pe::file_version(&exe), name), dir))
+                // The same build twice ("Adobe Photoshop 2026 - Copy"): the shorter name is Adobe's.
+                let name = std::cmp::Reverse(name);
+                Some(((regular, crate::inventory::year_of(&name.0), crate::pe::file_version(&exe), name), dir))
             })
             .collect();
         found.sort_by(|a, b| b.0.cmp(&a.0));
@@ -194,6 +196,21 @@ mod tests {
             assert!(acq.notes[0].contains("Adobe Photoshop 2025"), "names what was left: {:?}", acq.notes);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn a_hand_made_copy_of_the_folder_is_not_preferred() {
+        // Explorer names a copied folder in the language of Windows.
+        let root = tree("handmade", &[
+            "Adobe Photoshop 2026/Photoshop.exe",
+            "Adobe Photoshop 2026 - Copy/Photoshop.exe",
+            "Adobe Photoshop 2026 — копия/Photoshop.exe",
+        ]);
+        let ps = crate::catalog::find("photoshop").unwrap();
+        let src = Source::discover(&root).unwrap();
+        assert_eq!(src.app_dirs(&ps).len(), 3);
+        assert_eq!(src.app_dir(&ps).map(|d| folder_name(&d)).as_deref(), Some("Adobe Photoshop 2026"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

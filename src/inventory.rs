@@ -106,7 +106,7 @@ pub struct Inventory {
 pub fn year_of(dir: &str) -> Option<u16> {
     let b = dir.as_bytes();
     (0..b.len().saturating_sub(3)).rev().find_map(|i| {
-        let w = &dir[i..i + 4];
+        let w = dir.get(i..i + 4)?; // None inside a letter of another script
         let before_ok = i == 0 || !b[i - 1].is_ascii_digit();
         let after_ok = i + 4 >= b.len() || !b[i + 4].is_ascii_digit();
         if before_ok && after_ok && w.chars().all(|c| c.is_ascii_digit()) && (w.starts_with("19") || w.starts_with("20")) {
