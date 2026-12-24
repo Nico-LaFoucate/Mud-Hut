@@ -114,8 +114,9 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
     // Stage into drive_c preserving the Windows layout.
     fs::create_dir_all(prefix.join("drive_c"))
         .with_context(|| format!("cannot create prefix at {}", prefix.display()))?;
-    let _lock = crate::state::lock(prefix, "install")?;
+    let mut lock = crate::state::lock(prefix, "install")?;
     crate::hdpim::refuse_if_busy(prefix)?;
+    crate::update::finish_cut_off(em, prefix, &mut lock)?;
 
     let mut copied = 0u64;
     let mut last_pct = u8::MAX;

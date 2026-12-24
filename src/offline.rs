@@ -197,7 +197,8 @@ pub fn install(
         return Ok(());
     }
 
-    let _lock = crate::state::lock(prefix, "install")?;
+    let mut lock = crate::state::lock(prefix, "install")?;
+    crate::update::finish_cut_off(em, prefix, &mut lock)?;
 
     // WHERE THE DRIVER XML GOES, and why it is a choice rather than a constraint.
     //
