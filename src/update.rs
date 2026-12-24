@@ -38,6 +38,7 @@ use crate::feedcache::{self, Mode};
 use crate::hdpim::{Expect, Op};
 use crate::inventory::{InstalledApp, Managed};
 use crate::output::Emitter;
+use crate::snapshot::When;
 use crate::state;
 
 pub struct UpdateOpts {
@@ -505,7 +506,7 @@ fn auto_rollback(em: &Emitter, prefix: &Path, dir: &Path, meta: &mut crate::snap
         let left = if b.blocking() { b.blocking_names() } else { crate::busy::prefix_procs(prefix).iter().map(|p| p.exe_name()).collect() };
         anyhow::anyhow!("still running in this prefix: {}", left.join(", "))
     })?;
-    let notes = crate::snapshot::restore(prefix, dir, meta, crate::snapshot::HIVES)?;
+    let notes = crate::snapshot::restore(prefix, dir, meta, When::Now)?;
     em.progress("rollback", 80, "neutron prefix provision");
     let _ = crate::install::provision_quiet(prefix, stamped_wine(prefix).as_deref());
     em.progress("rollback", 100, "previous version restored");
@@ -536,6 +537,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     let mut lock = if o.dry_run { None } else { Some(state::job_lock(prefix, "update")?) };
     if !o.dry_run {
         em.event(&json!({"event": "prefix_lock", "held": false}), "");
+        crate::snapshot::note_cut_off(prefix);
         let log = state::log_path(prefix);
         let _ = std::fs::rename(&log, log.with_extension("log.1"));
         let _ = em.attach_log(&log);
@@ -576,7 +578,9 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         for (dir, mut meta) in cut {
             em.note(&format!("The last update of {} stopped before it finished; putting back how it was first.", name_of(&meta.app)));
             quiesce(em, prefix)?;
-            crate::snapshot::restore(prefix, &dir, &mut meta, crate::snapshot::HIVES)?;
+            for n in crate::snapshot::restore(prefix, &dir, &mut meta, When::Later)? {
+                em.note(&n);
+            }
             st.in_progress = None;
             let lu = state::LastUpdate {
                 ok: false,
@@ -771,8 +775,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
                 extra.insert("exe".into(), json!(exe.display().to_string()));
                 if let Some((d, m)) = &snap {
                     let mut m = m.clone();
-                    m.state = "committed".into();
-                    let _ = crate::snapshot::write_meta(d, &m);
+                    let _ = crate::snapshot::commit(prefix, d, &mut m);
                     extra.insert("snapshot".into(), json!(m.id));
                     let _ = crate::snapshot::prune(prefix, Some(&j.app.id), 1, Some(&m.id));
                 }
@@ -952,6 +955,7 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
         .into());
     };
     crate::snapshot::check_order(prefix, &meta)?;
+    crate::snapshot::note_cut_off(prefix);
     let log = state::log_path(prefix);
     let _ = em.attach_log(&log);
     em.set_app(Some(&meta.app));
@@ -969,9 +973,7 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
     let _ = state::write_state(prefix, &st);
     em.progress("rollback", 5, &format!("putting back {} {}", name_of(&meta.app), meta.from.clone().unwrap_or_default()));
     quiesce(em, prefix)?;
-    // A manual rollback keeps user.reg: the user's own settings since the update stay.
-    let hives: Vec<&str> = if meta.state == "pre-update" { crate::snapshot::HIVES.to_vec() } else { vec!["system.reg", "userdef.reg"] };
-    let r = crate::snapshot::restore(prefix, &dir, &mut meta, &hives);
+    let r = crate::snapshot::restore(prefix, &dir, &mut meta, When::Later);
     let notes = match r {
         Ok(n) => n,
         Err(e) => {
@@ -1018,6 +1020,9 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
     em.set_app(None);
     if !em.is_json() {
         outln!("{} put back to {}", meta.app, meta.from.clone().unwrap_or_default());
+        for n in &notes {
+            outln!("  {n}");
+        }
     }
     em.result(&json!({
         "ok": ok, "prefix": prefix_s, "app": meta.app, "snapshot": meta.id,

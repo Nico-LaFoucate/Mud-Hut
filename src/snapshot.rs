@@ -29,7 +29,7 @@
 //! still in place (newest first), because `caps\`, `Installers\` and the registry are shared by
 //! every app in the prefix.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
@@ -75,6 +75,30 @@ pub struct Meta {
     pub mudhut: String,
     pub entries: Vec<Entry>,
     pub hives: Vec<String>,
+    /// When the update stopped writing (seconds): what changed in the app folder later is the
+    /// user's. Only needed without the list of files `commit` keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<u64>,
+}
+
+/// When a copy is put back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// By the update that failed, with the prefix held since the copy was made: nothing in it is
+    /// the user's, so everything goes back to how it was (all the registry files too).
+    Now,
+    /// Later (`mudhut rollback`, or an update that was cut off): the apps may have been used since.
+    /// `user.reg` stays, and what the user put into the app folder is kept.
+    Later,
+}
+
+impl When {
+    fn hives(self) -> &'static [&'static str] {
+        match self {
+            When::Now => HIVES,
+            When::Later => &["system.reg", "userdef.reg"],
+        }
+    }
 }
 
 impl Meta {
@@ -518,6 +542,7 @@ fn create_in(prefix: &Path, dir: &Path, id: String, now: u64, app: &str, sap: &s
         mudhut: env!("CARGO_PKG_VERSION").into(),
         entries: vec![],
         hives: vec![],
+        settled: None,
     };
     write_meta(dir, &meta)?;
     for mut e in entries {
@@ -541,6 +566,142 @@ fn create_in(prefix: &Path, dir: &Path, id: String, now: u64, app: &str, sap: &s
     meta.state = "pre-update".into();
     write_meta(dir, &meta)?;
     Ok(meta)
+}
+
+/// Size and modification time: a file with both unchanged was not touched.
+type Stamp = (u64, i64, i64);
+
+fn stamp(m: &fs::Metadata) -> Stamp {
+    (m.len(), m.mtime(), m.mtime_nsec())
+}
+
+/// Adobe's own records (`caps`, `Installers`): nothing in them is the user's.
+fn is_record(e: &Entry) -> bool {
+    let rel = e.rel.to_ascii_lowercase();
+    rel.ends_with("/common files/adobe/caps") || rel.ends_with("/common files/adobe/installers")
+}
+
+/// The folders the user may have put files into (plug-ins, scripts, presets).
+fn app_trees(meta: &Meta) -> impl Iterator<Item = (usize, &Entry)> {
+    meta.entries.iter().enumerate().filter(|(_, e)| e.kind == "tree" && !is_record(e))
+}
+
+fn after_path(dir: &Path) -> PathBuf {
+    dir.join("after").join("files.json")
+}
+
+/// The update finished: the copy becomes what `mudhut rollback` puts back. The files the app
+/// folders hold now are listed beside it, so a rollback weeks later can tell the update's files
+/// from the ones the user added or changed since.
+pub fn commit(prefix: &Path, dir: &Path, meta: &mut Meta) -> Result<()> {
+    let mut files: BTreeMap<String, Stamp> = BTreeMap::new();
+    for (_, e) in app_trees(meta) {
+        let tree = prefix.join(&e.rel);
+        for f in walkdir::WalkDir::new(&tree).follow_links(false).into_iter().flatten().filter(|f| !f.file_type().is_dir()) {
+            if let (Ok(r), Ok(m)) = (f.path().strip_prefix(prefix), f.metadata()) {
+                files.insert(r.to_string_lossy().to_lowercase(), stamp(&m));
+            }
+        }
+    }
+    let list = after_path(dir);
+    fs::create_dir_all(list.parent().unwrap_or(dir))?;
+    write_whole(&list, &serde_json::to_vec(&files)?)?;
+    meta.settled = Some(crate::clock::now_secs());
+    meta.state = "committed".into();
+    write_meta(dir, meta)
+}
+
+/// Remember when each update that was cut off stopped writing: the last line of its log. Call it
+/// with the job lock held, before the log is written again.
+pub fn note_cut_off(prefix: &Path) {
+    let Some(at) = fs::metadata(crate::state::log_path(prefix)).ok().map(|m| m.mtime().max(0) as u64) else { return };
+    for (dir, mut m) in list(prefix) {
+        if m.state == "pre-update" && m.settled.is_none() {
+            m.settled = Some(at.max(m.created_secs));
+            let _ = write_meta(&dir, &m);
+        }
+    }
+}
+
+/// `rel` inside `dir`, each part spelled as it is there when only its case differs (Windows names).
+fn find_ci(dir: &Path, rel: &Path) -> PathBuf {
+    let mut cur = dir.to_path_buf();
+    for part in rel.components() {
+        let exact = cur.join(part);
+        let want = part.as_os_str().to_string_lossy().to_lowercase();
+        cur = if fs::symlink_metadata(&exact).is_ok() {
+            exact
+        } else {
+            fs::read_dir(&cur).into_iter().flatten().flatten().map(|e| e.path())
+                .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want))
+                .unwrap_or(exact)
+        };
+    }
+    cur
+}
+
+/// Before the replaced version (moved aside in `trash`) is deleted: keep what the user put into or
+/// changed in the app folders since the update. Files the update did not bring and the earlier
+/// version does not have go back into their folder; the rest goes to `.mudhut/kept/<id>/`. Without
+/// the list from `commit` nobody can tell which new files are the user's, so all go there.
+fn keep_user_files(prefix: &Path, dir: &Path, meta: &Meta, trash: &Path) -> Result<Vec<String>> {
+    let after: Option<BTreeMap<String, Stamp>> = fs::read(after_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let settled = meta.settled.unwrap_or(meta.created_secs) as i64;
+    let kept = crate::state::dir(prefix).join("kept").join(&meta.id);
+    let aside = |from: &Path, to: PathBuf| -> Result<()> {
+        fs::create_dir_all(to.parent().unwrap_or(&kept))?;
+        move_any(from, &free_name(&to)).with_context(|| format!("keeping {}", to.display()))
+    };
+    let moved: Vec<(String, PathBuf)> = fs::read_dir(trash)?.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect();
+    let (mut back, mut set_aside) = (0usize, 0usize);
+    for (i, e) in app_trees(meta) {
+        let cur = prefix.join(&e.rel);
+        for (_, old) in moved.iter().filter(|(n, p)| (*n == format!("e{i}") || n.starts_with(&format!("e{i}-"))) && p.is_dir()) {
+            let files: Vec<walkdir::DirEntry> = walkdir::WalkDir::new(old).follow_links(false).into_iter().filter_map(|f| f.ok()).filter(|f| !f.file_type().is_dir()).collect();
+            for f in files {
+                let (r, m) = (f.path().strip_prefix(old)?, f.metadata()?);
+                let to = find_ci(&cur, r);
+                let there = fs::symlink_metadata(&to).ok();
+                if there.as_ref().is_some_and(|t| stamp(t) == stamp(&m)) {
+                    continue; // the earlier version has the same file
+                }
+                let into_kept = match after.as_ref().map(|a| a.get(&Path::new(&e.rel).join(r).to_string_lossy().to_lowercase())) {
+                    Some(Some(s)) if *s == stamp(&m) => continue, // the update's own
+                    Some(None) => there.is_some(),
+                    Some(Some(_)) => true,
+                    None if there.is_some() && m.ctime() <= settled => continue,
+                    None => true,
+                };
+                if !into_kept && to.parent().is_some_and(|p| fs::create_dir_all(p).is_ok()) && move_any(f.path(), &to).is_ok() {
+                    back += 1;
+                } else {
+                    aside(f.path(), kept.join(stored(&e.rel)).join(r))?;
+                    set_aside += 1;
+                }
+            }
+        }
+    }
+    // Set aside by an older Mud Hut whose restore was cut off: which folder is which is not known.
+    for (n, p) in moved.iter().filter(|(n, _)| !n.starts_with('e')) {
+        aside(p, kept.join(n))?;
+        set_aside += 1;
+    }
+    let mut notes = Vec::new();
+    if back > 0 {
+        notes.push(format!("files added to the app folder since the update were put back into it: {back}"));
+    }
+    if set_aside > 0 {
+        notes.push(if after.is_some() {
+            format!("files changed since the update are kept in {} ({set_aside})", kept.display())
+        } else {
+            format!(
+                "files of the replaced version that the earlier one does not have, or that were changed since, are kept in {} ({set_aside}). \
+                 Take plug-ins, scripts and presets of your own from there; delete the folder when you do not need it",
+                kept.display()
+            )
+        });
+    }
+    Ok(notes)
 }
 
 /// Delete the copies that were never finished (Mud Hut was stopped while it made them): the update
@@ -619,15 +780,13 @@ fn free_name(path: &Path) -> PathBuf {
     p
 }
 
-/// Put a snapshot back. `hives`: which registry files to restore (an automatic rollback restores
-/// all three; a later, manual one keeps `user.reg`, the user's own settings since the update).
-/// The prefix's wine session must be ended. Consumes the snapshot's trees (they are renamed
+/// Put a snapshot back (`when`: see [`When`]). Returns notes for the user. The prefix's wine session must be ended. Consumes the snapshot's trees (they are renamed
 /// into place).
 ///
 /// It can be run again after it was cut off or failed: what it moves aside goes to
 /// `.mudhut/trash/<id>/e<entry number>` under a name that is still free, so a second run never
 /// meets the first one's folders there, and entries that are back already are left alone.
-pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Result<Vec<String>> {
+pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, when: When) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     // A Mud Hut up to 0.3.14 kept only the link of an app folder that is one.
     if let Some(e) = meta.entries.iter().find(|e| is_program_tree(e) && dir.join("files").join(stored(&e.rel)).is_symlink()) {
@@ -645,6 +804,14 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
     fs::create_dir_all(&trash)?;
     // Said before anything moves: a run that fails or is cut off is then taken up again by
     // `mudhut rollback` or the next update. (A full disk may refuse this; the renames still work.)
+    if meta.settled.is_none() {
+        meta.settled = match (when, meta.state.as_str()) {
+            (When::Now, _) => Some(crate::clock::now_secs()),
+            // Its record was written last when the update finished.
+            (_, "committed") => fs::metadata(meta_path(dir)).ok().map(|m| m.mtime().max(0) as u64),
+            _ => None,
+        };
+    }
     meta.state = "rollback-failed".into();
     let _ = write_meta(dir, meta);
     for (i, e) in meta.entries.iter().enumerate() {
@@ -681,10 +848,13 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
             }
         }
     }
+    if when == When::Later {
+        notes.extend(keep_user_files(prefix, dir, meta, &trash)?);
+    }
     // Every folder is back: free what the failed or replaced version took before the registry is
     // written (a full disk is a common reason to be here).
     let _ = fs::remove_dir_all(&trash);
-    for h in hives {
+    for h in when.hives() {
         let s = dir.join("hives").join(h);
         if !s.is_file() {
             continue;
@@ -831,7 +1001,7 @@ mod tests {
         fs::write(p.join("drive_c/Program Files/Common Files/Adobe/Startup Scripts CC/au.dat"), b"new").unwrap();
         fs::write(p.join("system.reg"), b"new system").unwrap();
         fs::write(p.join("user.reg"), b"new user").unwrap();
-        let notes = restore(&p, &dir, &mut meta, HIVES).unwrap();
+        let notes = restore(&p, &dir, &mut meta, When::Now).unwrap();
         assert_eq!(fs::read(app.join("Adobe Audition.exe")).unwrap(), b"old exe");
         assert!(!app.join("new-in-26.5.dll").exists(), "files the update added are gone");
         assert_eq!(fs::read(app.join("Plug-ins/third-party.aex")).unwrap(), b"user plugin");
@@ -856,7 +1026,7 @@ mod tests {
         let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), entries).unwrap();
         fs::write(p.join(prefs).join("prefs.txt"), b"changed after the update").unwrap();
         fs::write(p.join("user.reg"), b"user settings since").unwrap();
-        restore(&p, &dir, &mut meta, &["system.reg", "userdef.reg"]).unwrap();
+        restore(&p, &dir, &mut meta, When::Later).unwrap();
         assert_eq!(fs::read(p.join(prefs).join("prefs.txt")).unwrap(), b"changed after the update");
         assert_eq!(fs::read(p.join("user.reg")).unwrap(), b"user settings since");
         let _ = fs::remove_dir_all(&p);
@@ -875,7 +1045,7 @@ mod tests {
         ];
         let (dir, mut meta) = create(&p, "premiere", "PPRO", Some("25.3.0.84"), Some("25.6.6.5"), entries).unwrap();
         fs::write(p.join(rel), b"after the update").unwrap();
-        let notes = restore(&p, &dir, &mut meta, HIVES).unwrap();
+        let notes = restore(&p, &dir, &mut meta, When::Now).unwrap();
         assert_eq!(fs::read(p.join(rel)).unwrap(), b"before");
         assert!(notes.iter().any(|n| n.contains("already restored")), "{notes:?}");
         assert_eq!(meta.state, "rolled-back");
@@ -902,7 +1072,7 @@ mod tests {
         for n in 0..meta.entries.len() {
             fs::create_dir_all(trash.join(format!("e{n}/x"))).unwrap();
         }
-        restore(&p, &dir, &mut meta, HIVES).unwrap();
+        restore(&p, &dir, &mut meta, When::Now).unwrap();
         assert_eq!(fs::read(p.join(app).join("Adobe Audition.exe")).unwrap(), b"old exe");
         assert_eq!(fs::read(p.join(caps).join("hdpim.db")).unwrap(), b"old db");
         assert_eq!(meta.state, "rolled-back");
@@ -917,15 +1087,17 @@ mod tests {
         let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), scope(&p, app, None, &[])).unwrap();
         for h in ["system.reg", "user.reg"] {
             fs::write(p.join(h), b"the registry now").unwrap();
+        }
+        for h in ["system.reg", "user.reg"] {
             // Nothing can be written beside it (what a full disk does to the write).
             fs::create_dir_all(p.join(format!("{h}.part"))).unwrap();
-            assert!(restore(&p, &dir, &mut meta, &[h]).is_err());
+            assert!(restore(&p, &dir, &mut meta, When::Now).is_err());
             assert_eq!(fs::read(p.join(h)).unwrap(), b"the registry now", "{h}");
             assert!(!crate::state::dir(&p).join("trash").join(&meta.id).exists(), "the space is freed before {h} is written");
             fs::remove_dir(p.join(format!("{h}.part"))).unwrap();
-            restore(&p, &dir, &mut meta, &[h]).unwrap();
-            assert!(fs::read(p.join(h)).unwrap().starts_with(b"old "), "{h}");
         }
+        restore(&p, &dir, &mut meta, When::Now).unwrap();
+        assert_eq!(fs::read(p.join("user.reg")).unwrap(), b"old user");
         let _ = fs::remove_dir_all(&p);
     }
 
@@ -936,12 +1108,12 @@ mod tests {
         let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), scope(&p, app, None, &[])).unwrap();
         fs::write(p.join(app).join("Adobe Audition.exe"), b"NEW exe").unwrap();
         fs::create_dir_all(p.join("system.reg.part")).unwrap();
-        assert!(restore(&p, &dir, &mut meta, HIVES).is_err());
+        assert!(restore(&p, &dir, &mut meta, When::Now).is_err());
         assert_eq!(list(&p)[0].1.state, "rollback-failed", "on disk too, whoever asked for it");
         assert!(prune(&p, None, 0, None).is_empty(), "the only way back is not pruned");
         fs::remove_dir(p.join("system.reg.part")).unwrap();
         let (dir, mut meta) = pick(&p, Some("audition"), None).expect("`mudhut rollback` finds it");
-        restore(&p, &dir, &mut meta, HIVES).unwrap();
+        restore(&p, &dir, &mut meta, When::Now).unwrap();
         assert_eq!(fs::read(p.join(app).join("Adobe Audition.exe")).unwrap(), b"old exe");
         assert_eq!(fs::read(p.join("system.reg")).unwrap(), b"old system");
         assert!(pick(&p, Some("audition"), None).is_none(), "used up");
@@ -995,7 +1167,7 @@ mod tests {
             std::os::unix::fs::symlink(&real, &d).unwrap();
         }
         fs::write(real.join("Adobe Audition.exe"), b"half updated").unwrap();
-        assert!(restore(&p, &dir, &mut meta, HIVES).is_err());
+        assert!(restore(&p, &dir, &mut meta, When::Now).is_err());
         assert_eq!(meta.state, "pre-update");
         let _ = fs::remove_dir_all(&p);
     }
@@ -1020,7 +1192,7 @@ mod tests {
         let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), entries).unwrap();
         fs::remove_dir_all(away.join("Docs/Adobe/Audition")).unwrap();
         fs::write(away.join("Docs/Adobe/shared.txt"), b"after").unwrap();
-        restore(&p, &dir, &mut meta, HIVES).unwrap();
+        restore(&p, &dir, &mut meta, When::Now).unwrap();
         assert_eq!(fs::read(p.join(docs).join("Audition/p.txt")).unwrap(), b"mine");
         assert_eq!(fs::read(p.join(docs).join("shared.txt")).unwrap(), b"before");
         // The whole Adobe folder linked to it: refused before anything is copied.
@@ -1030,6 +1202,65 @@ mod tests {
         assert!(format!("{e:#}").contains("on another drive"), "{e:#}");
         let _ = fs::remove_dir_all(&p);
         let _ = fs::remove_dir_all(&away);
+    }
+
+    /// An update of the fixture's Audition: a new program file, a changed one of Adobe's, one more.
+    fn updated(p: &Path) -> (PathBuf, PathBuf, Meta) {
+        let rel = "drive_c/Program Files/Adobe/Adobe Audition 2026";
+        let app = p.join(rel);
+        fs::write(app.join("Plug-ins/script.jsx"), b"mine, v1").unwrap();
+        let (dir, meta) = create(p, "audition", "AUDT", Some("26.3.0.79"), Some("26.5.0.82"), scope(p, rel, None, &[])).unwrap();
+        fs::write(app.join("Adobe Audition.exe"), b"NEW exe").unwrap();
+        fs::write(app.join("new-in-26.5.dll"), b"x").unwrap();
+        (app, dir, meta)
+    }
+
+    #[test]
+    fn a_later_rollback_keeps_what_the_user_added() {
+        let p = fixture();
+        let (app, dir, mut meta) = updated(&p);
+        commit(&p, &dir, &mut meta).unwrap();
+        // Weeks later: a new plug-in (its folder spelled another way), a new preset, a changed script.
+        fs::create_dir_all(app.join("plug-ins/Mine")).unwrap();
+        fs::write(app.join("plug-ins/Mine/mine.8bf"), b"plug-in").unwrap();
+        fs::create_dir_all(app.join("Presets")).unwrap();
+        fs::write(app.join("Presets/look.xml"), b"preset").unwrap();
+        fs::write(app.join("Plug-ins/script.jsx"), b"mine, version 2").unwrap();
+        let notes = restore(&p, &dir, &mut meta, When::Later).unwrap();
+        assert_eq!(fs::read(app.join("Adobe Audition.exe")).unwrap(), b"old exe");
+        assert!(!app.join("new-in-26.5.dll").exists(), "the newer version's own file is gone");
+        assert_eq!(fs::read(app.join("Plug-ins/Mine/mine.8bf")).unwrap(), b"plug-in", "in the folder the app reads");
+        assert_eq!(fs::read(app.join("Presets/look.xml")).unwrap(), b"preset");
+        assert_eq!(fs::read(app.join("Plug-ins/script.jsx")).unwrap(), b"mine, v1");
+        let kept = crate::state::dir(&p).join("kept").join(&meta.id);
+        assert_eq!(fs::read(kept.join("C/Program Files/Adobe/Adobe Audition 2026/Plug-ins/script.jsx")).unwrap(), b"mine, version 2");
+        assert_eq!(walkdir::WalkDir::new(&kept).into_iter().flatten().filter(|e| e.file_type().is_file()).count(), 1);
+        assert!(notes.iter().any(|n| n.contains(&kept.display().to_string())), "{notes:?}");
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn without_a_list_of_the_updates_files_the_new_ones_are_kept_aside() {
+        // Copies made before `commit` kept that list, and updates that were cut off.
+        for state in ["committed", "pre-update"] {
+            let p = fixture();
+            let (app, dir, mut meta) = updated(&p);
+            meta.state = state.into();
+            write_meta(&dir, &meta).unwrap();
+            fs::write(crate::state::log_path(&p), b"{}\n").unwrap();
+            note_cut_off(&p);
+            let mut meta = list(&p)[0].1.clone();
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            fs::write(app.join("Plug-ins/mine.8bf"), b"plug-in").unwrap();
+            fs::write(app.join("Plug-ins/script.jsx"), b"mine, version 2").unwrap();
+            restore(&p, &dir, &mut meta, When::Later).unwrap();
+            assert_eq!(fs::read(app.join("Adobe Audition.exe")).unwrap(), b"old exe");
+            let kept = crate::state::dir(&p).join("kept").join(&meta.id).join("C/Program Files/Adobe/Adobe Audition 2026");
+            assert_eq!(fs::read(kept.join("Plug-ins/mine.8bf")).unwrap(), b"plug-in", "{state}");
+            assert_eq!(fs::read(kept.join("Plug-ins/script.jsx")).unwrap(), b"mine, version 2", "{state}");
+            assert!(!kept.join("Adobe Audition.exe").exists(), "{state}: the replaced program file is not kept");
+            let _ = fs::remove_dir_all(&p);
+        }
     }
 
     #[test]
