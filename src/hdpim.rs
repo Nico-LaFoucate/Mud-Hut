@@ -761,7 +761,9 @@ fn workflow_error(log: &str) -> Option<u32> {
 }
 
 /// HDPIM's per-package failure line: "Error occurred in <extract|install|...> of package (...).
-/// Error code: 'N'". Not terminal on its own (HDPIM retries), so callers pair it with silence.
+/// Error code: 'N'". Not terminal on its own (HDPIM retries), so callers pair it with silence. A
+/// later "Completed '<task>' task for Package (...)" for the same package means a retry worked: the
+/// error is over.
 fn task_error(log: &str) -> Option<u32> {
     let i = log.rfind(" of package (")?;
     let line_start = log[..i].rfind('\n').map(|j| j + 1).unwrap_or(0);
@@ -769,8 +771,41 @@ fn task_error(log: &str) -> Option<u32> {
     if !line.contains("Error occurred in ") {
         return None;
     }
+    let package = &log[i + " of package ".len()..];
+    let package = &package[..package.find(')')? + 1];
+    let done = format!("task for Package {package}");
+    if log[i..].lines().any(|l| l.contains("Completed '") && l.contains(&done)) {
+        return None;
+    }
     let j = line.find("Error code: '")? + "Error code: '".len();
     line[j..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
+/// How long Adobe's installer may do nothing at all (no log line, no change in the size of the app
+/// folder) before it counts as stuck.
+const STALL_LIMIT: Duration = Duration::from_secs(40 * 60);
+/// The longest it may run while it is still working. This was 40 minutes in all, which a large app
+/// on a slow disk or a USB drive can need: it was stopped half-way, every time.
+const HARD_LIMIT: Duration = Duration::from_secs(12 * 3600);
+
+/// Why a running installer is stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// A package failed (HDPIM's code) and nothing has happened since.
+    Package(u32),
+    /// Nothing happened for [`STALL_LIMIT`], or it ran for [`HARD_LIMIT`].
+    Stalled,
+}
+
+/// Whether to stop Adobe's installer: `elapsed` since it started, `quiet` since it last did
+/// anything, and its log so far.
+fn stop_reason(elapsed: Duration, quiet: Duration, log: &str) -> Option<Stop> {
+    if let Some(code) = task_error(log) {
+        if quiet >= Duration::from_secs(120) {
+            return Some(Stop::Package(code));
+        }
+    }
+    (quiet >= STALL_LIMIT || elapsed >= HARD_LIMIT).then_some(Stop::Stalled)
 }
 
 /// Wait (bounded) for hdpim.db to show `expect`. HDPIM writes its record as the last task
@@ -828,7 +863,7 @@ pub fn run_hdpim(
     cmd.arg(&cfg.hdpim_host)
         .arg(HDPIM_WIN)
         .arg(&driver_win)
-        .arg("2400") // pump-second ceiling
+        .arg(HARD_LIMIT.as_secs().to_string()) // pump-second ceiling
         .arg(op.verb())
         .arg(&expect.sap) // the host waits for HDPIM to release THIS product's lock
         .current_dir(cwd)
@@ -860,42 +895,42 @@ pub fn run_hdpim(
     let mut child = cmd.spawn().context("spawning hdpim_host")?;
 
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(2400);
     let stop = |child: &mut std::process::Child| {
         let _ = child.kill();
         let _ = child.wait();
     };
-    let (mut last_len, mut last_growth) = (0usize, Instant::now());
+    let (mut last_seen, mut last_growth) = ((0usize, 0u64), Instant::now());
     loop {
         let exited = child.try_wait().context("polling hdpim_host")?;
         // Read the log AFTER polling, so a completion line written just before the host
         // exited is seen.
         let log = read_log(&host_log_path);
-        // Progress is HDPIM's own output; the host's "[host] alive" heartbeat every 10 s is not.
-        let hdpim_lines = log.matches("HDPIM[").count();
-        if hdpim_lines != last_len {
-            last_len = hdpim_lines;
+        // Progress is HDPIM's own output, or the app folder changing size (one large package can
+        // take minutes without a line); the host's "[host] alive" heartbeat every 10 s is not.
+        let mb = dir_size_mb(prefix, cat);
+        let seen = (log.matches("HDPIM[").count(), mb);
+        if seen != last_seen {
+            last_seen = seen;
             last_growth = Instant::now();
         }
+        let stop_now = stop_reason(started.elapsed(), last_growth.elapsed(), &log);
 
         // A package task failed and HDPIM then went quiet. Measured on a corrupted package:
         // four extract retries, "Error occurred in extract of package (...). Error code: '127'",
         // then no workflow error and no further HDPIM output (only the host's heartbeat); the host
-        // would have sat out its 40-minute ceiling. Two silent minutes after a task error is the
+        // would have sat out its whole ceiling. Two silent minutes after a task error is the
         // failure.
-        if let Some(code) = task_error(&log) {
-            if last_growth.elapsed() >= Duration::from_secs(120) {
-                stop(&mut child);
-                wineserver_wait_bounded(cfg, prefix, Duration::from_secs(60), em);
-                let kept = kept_log(&host_log_path);
-                return Err(crate::failure::Failure::new(
-                    "installer-error",
-                    crate::failure::EX_FAIL,
-                    format!("{} (HDPIM task error {code}){kept}", workflow_error_meaning(code, op)),
-                )
-                .with("hdpim_error", code)
-                .into());
-            }
+        if let Some(Stop::Package(code)) = stop_now {
+            stop(&mut child);
+            wineserver_wait_bounded(cfg, prefix, Duration::from_secs(60), em);
+            let kept = kept_log(&host_log_path);
+            return Err(crate::failure::Failure::new(
+                "installer-error",
+                crate::failure::EX_FAIL,
+                format!("{} (HDPIM task error {code}){kept}", workflow_error_meaning(code, op)),
+            )
+            .with("hdpim_error", code)
+            .into());
         }
 
         if let Some(code) = workflow_error(&log) {
@@ -960,12 +995,17 @@ pub fn run_hdpim(
             )
             .into());
         }
-        if Instant::now() >= deadline {
+        if stop_now == Some(Stop::Stalled) {
             stop(&mut child);
             wineserver_wait_bounded(cfg, prefix, Duration::from_secs(60), em);
             let tail: Vec<&str> = log.lines().rev().take(5).collect();
             bail!(
-                "HDPIM {} timed out after 2400s without reporting completion.\nLast lines:\n{}{}",
+                "{}, so Mud Hut stopped it ({}).\nLast lines:\n{}{}",
+                if started.elapsed() >= HARD_LIMIT {
+                    format!("Adobe's installer was still not finished after {} hours", HARD_LIMIT.as_secs() / 3600)
+                } else {
+                    format!("Adobe's installer did nothing for {} minutes", STALL_LIMIT.as_secs() / 60)
+                },
                 op.verb(),
                 tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
                 kept_log(&host_log_path)
@@ -982,7 +1022,6 @@ pub fn run_hdpim(
         // finish, while the MESSAGE carries the real, checkable signal: megabytes
         // written so far and tasks finished.
         let secs = Instant::now().saturating_duration_since(started).as_secs();
-        let mb = dir_size_mb(prefix, cat);
         let tasks = log.matches("Completed 'INSTALL' task").count() + log.matches("Completed 'UN-INSTALL' task").count();
         let pct = 25u8 + (60.0 * (1.0 - (-(secs as f64) / 420.0).exp())) as u8;
         em.progress(
@@ -1314,6 +1353,29 @@ mod tests {
                      "mudhut\0install\0photoshop\0--prefix\0/x/Adobe/\0"] {
             assert!(is_install_into(same.as_bytes(), p), "{same:?}");
         }
+    }
+
+    const FAILED: &str = "  HDPIM[60] HDPIM|ExtractManager :: Error occurred in extract of package (Name: AdobeAudition26All Version: 26.5.0.82). Error code: '127'\n";
+
+    #[test]
+    fn a_slow_installer_is_stopped_only_when_nothing_happens() {
+        let (min, s) = (|m: u64| Duration::from_secs(m * 60), Duration::from_secs);
+        assert_eq!(stop_reason(min(41), s(10), ""), None, "past 40 minutes and still working");
+        assert_eq!(stop_reason(min(300), s(600), ""), None);
+        assert_eq!(stop_reason(min(41), min(40), ""), Some(Stop::Stalled), "nothing for 40 minutes");
+        assert_eq!(stop_reason(HARD_LIMIT, s(1), ""), Some(Stop::Stalled), "it does end");
+    }
+
+    #[test]
+    fn a_package_error_counts_only_until_that_package_completes() {
+        let (early, quiet) = (Duration::from_secs(600), Duration::from_secs(130));
+        assert_eq!(stop_reason(early, quiet, FAILED), Some(Stop::Package(127)));
+        assert_eq!(stop_reason(early, Duration::from_secs(30), FAILED), None, "HDPIM may still be retrying");
+        let done = |name: &str| format!("{FAILED}  HDPIM[30] HDPIM|TaskManager :: Completed 'EXTRACT' task for Package (Name: {name} Version: 26.5.0.82), Time taken '3' sec \n");
+        assert_eq!(stop_reason(early, quiet, &done("AdobeAudition26All")), None, "the retry worked; a big package can be quiet for longer");
+        assert_eq!(stop_reason(early, quiet, &done("AdobeAudition26All-Other")), Some(Stop::Package(127)), "another package completing settles nothing");
+        // Failed again after completing once: the last error stands.
+        assert_eq!(stop_reason(early, quiet, &format!("{}{FAILED}", done("AdobeAudition26All"))), Some(Stop::Package(127)));
     }
 
     #[test]
