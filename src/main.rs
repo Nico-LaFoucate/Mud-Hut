@@ -244,7 +244,8 @@ struct InstallArgs {
     /// payload layout) or a disc image (`.iso`/`.img`), which Mud Hut mounts
     /// read-only; a read-only source works, the driver XML then goes to a scratch
     /// dir with absolute paths. For `download`: optional, packages you already
-    /// staged (nothing is downloaded).
+    /// have: the build in that folder is installed, and only what is missing is
+    /// downloaded (into Mud Hut's cache; your folder is never changed).
     #[arg(long)]
     source: Option<PathBuf>,
 

@@ -513,11 +513,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     // A closing terminal must not end an update half-way.
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     if !o.sources.is_empty() {
-        let mut v: Vec<PathBuf> = std::env::var_os("MUDHUT_PACKAGE_SOURCES").map(|x| std::env::split_paths(&x).collect()).unwrap_or_default();
-        v.extend(o.sources.iter().cloned());
-        if let Ok(j) = std::env::join_paths(v) {
-            std::env::set_var("MUDHUT_PACKAGE_SOURCES", j);
-        }
+        crate::download::add_package_sources(&o.sources);
     }
 
     // One Mud Hut job per prefix; the prefix itself is taken only after the download (see

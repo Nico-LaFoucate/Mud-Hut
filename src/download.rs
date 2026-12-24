@@ -31,9 +31,9 @@ use crate::output::{Bytes, Emitter};
 /// `install --method download`: install a genuine app into `prefix` via the HDPIM
 /// offline engine (decrypt, no Set-up.exe/WAM/CC-desktop). Without `source`, downloads
 /// the product and its dependency components (resolved from the product feed) into the
-/// download cache; with `source`, uses the packages already staged there and downloads only
-/// what is missing. Then writes the product's DriverInfo beside the packages, runs the engine
-/// and provisions.
+/// download cache; with `source`, installs the build whose packages are staged there and
+/// downloads only what is missing, into the cache: the source is the user's own and is never
+/// written to. Then writes the product's DriverInfo, runs the engine and provisions.
 #[allow(clippy::too_many_arguments)]
 pub fn install(
     em: &Emitter,
@@ -49,10 +49,21 @@ pub fn install(
     let cat = crate::catalog::find(app_id)
         .with_context(|| format!("unknown app '{app_id}' (see `mudhut apps`)"))?;
 
+    if let Some(s) = source.filter(|s| !s.is_dir()) {
+        bail!("--source is not a directory: {}", s.display());
+    }
+
     // Resolve the product + its downloadable dependencies (lightweight: no payloads).
     let ledger = Ledger::load(em)?;
-    let build = crate::feed::resolve_build_version(em, &ledger, app_id, opts.major, opts.allow_unverified)?;
-    let (manifest, raw_manifest) = crate::feed::fetch_manifest(em, &ledger, &build)?;
+    let staged = source.and_then(|s| staged_build(em, s, &cat, opts.major, &crate::verified::load(false).list));
+    let (build, manifest, raw_manifest) = match staged {
+        Some(b) => b,
+        None => {
+            let build = crate::feed::resolve_build_version(em, &ledger, app_id, opts.major, opts.allow_unverified)?;
+            let (manifest, raw) = crate::feed::fetch_manifest(em, &ledger, &build)?;
+            (build, manifest, raw)
+        }
+    };
     let (lang, why) = crate::lang::choose(opts.language.as_deref(), crate::lang::desktop_language().as_deref(),
                                           &crate::lang::available(&manifest))?;
     em.note(&format!("install language: {why}"));
@@ -65,16 +76,12 @@ pub fn install(
         dep_builds.iter().map(|b| b.sap.clone()).collect();
     plan.dependencies.retain(|d| staged.contains(&d.sap));
 
-    // Staging: use a caller-supplied `--source` as-is, else download to a cache dir.
-    let products = match source {
-        Some(s) => {
-            if !s.is_dir() {
-                bail!("--source is not a directory: {}", s.display());
-            }
-            s.to_path_buf()
-        }
-        None => cache_products_dir(&plan)?,
-    };
+    // Staging: a cache dir. What a caller-supplied `--source` already has is used from there.
+    let cache = cache_root().context("no HOME/XDG_CACHE_HOME for the download cache")?;
+    let products = products_in(&cache, &plan);
+    if let Some(s) = source {
+        add_package_sources(&[s.to_path_buf()]);
+    }
 
     em.note(&format!(
         "install {} {} ({}) + {} dep(s) -> {}",
@@ -82,7 +89,7 @@ pub fn install(
         plan.product_version,
         plan.sap,
         plan.dependencies.len(),
-        products.display()
+        source.unwrap_or(&products).display()
     ));
 
     // Already installed: re-running a finished install downloaded gigabytes and then failed in
@@ -142,13 +149,19 @@ pub fn install(
     });
     let _ = crate::state::write_state(prefix, &st);
     let _clear = ClearInProgress(prefix);
-    check_space(prefix, source.is_none().then_some(products.as_path()), &plan)?;
+    let in_source = source.is_some_and(|s| product_in(s, &plan, &raw_manifest));
+    check_space(prefix, (!in_source).then_some(products.as_path()), &plan)?;
 
-    let roots = stage(em, &ledger, &plan, &raw_manifest, &dep_builds, &products, source.is_some())?;
+    let roots = stage(em, &ledger, &plan, &raw_manifest, &dep_builds, &cache, source)?;
 
-    // Write the DriverInfo beside the packages (EsdDirectory is relative to it), or with
-    // absolute paths when a component had to be staged elsewhere.
-    let driver_xml = crate::driver::write_driver_xml_roots(&plan, &products, &roots, &crate::driver::Request::default())?;
+    // Write the DriverInfo beside the packages (EsdDirectory is relative to it), or for a
+    // `--source` into a scratch dir with absolute paths (as offline.rs does for a read-only one).
+    let xml_dir = match source {
+        Some(_) => std::env::temp_dir().join(format!("mudhut-driver-{}", std::process::id())),
+        None => products.clone(),
+    };
+    fs::create_dir_all(&xml_dir).with_context(|| format!("creating {}", xml_dir.display()))?;
+    let driver_xml = crate::driver::write_driver_xml_roots(&plan, &xml_dir, &roots, &crate::driver::Request::default())?;
 
     let ready = format!("{} {} is downloaded.", cat.name.trim_end_matches(" (experimental)"), crate::version::label(&plan.product_version));
     crate::hdpim::wait_for_prefix(em, &mut lock, prefix, "install", &ready)?;
@@ -160,12 +173,22 @@ pub fn install(
     let _ = crate::state::write_state(prefix, &st);
 
     // Shared HDPIM tail (same engine `offline` uses).
-    hdpim_install_and_provision_opts(em, &cat, &plan, &driver_xml, &products, prefix, "download", dry_run, opts.remove_previous.as_deref())?;
+    let installed = hdpim_install_and_provision_opts(em, &cat, &plan, &driver_xml, &xml_dir, prefix, "download", dry_run, opts.remove_previous.as_deref());
+    if source.is_some() {
+        let _ = fs::remove_dir_all(&xml_dir);
+    }
+    installed?;
 
     // The downloaded packages are tens of GB and are never read again once installed.
-    // Only OUR cache is removed — never a caller-supplied --source.
+    // Only OUR cache is removed — never a caller-supplied --source, also when that is a kept
+    // download inside the cache.
     if !keep_download {
-        let mut ours: Vec<PathBuf> = roots.values().filter(|r| source.is_none() || !r.starts_with(&products)).cloned().collect();
+        let theirs = source.and_then(|s| s.canonicalize().ok());
+        let is_theirs = |r: &PathBuf| match (&theirs, r.parent().and_then(|c| c.canonicalize().ok())) {
+            (Some(s), Some(c)) => r.as_path() == source.unwrap_or(s) || s.starts_with(c),
+            _ => false,
+        };
+        let mut ours: Vec<PathBuf> = roots.values().filter(|r| !is_theirs(r)).cloned().collect();
         ours.sort();
         ours.dedup();
         for r in ours {
@@ -193,12 +216,77 @@ impl Drop for ClearInProgress<'_> {
     }
 }
 
+/// Whether `products` holds exactly this build of the plan's product, complete.
+fn product_in(products: &Path, plan: &DownloadPlan, raw_manifest: &str) -> bool {
+    fs::read_to_string(products.join(&plan.sap).join("Application.json")).is_ok_and(|raw| raw == raw_manifest)
+        && missing_payloads(plan, products).is_empty()
+}
+
+/// The build of `cat` whose manifest is staged in a `--source` folder: that is the one to install.
+/// None, with the reason in a note, when it cannot be: Adobe's feed then names the build, as
+/// without a source.
+///
+/// 🚨 The build used to come from the feed always, and a source holding another one was "completed"
+/// in place: a kept Photoshop 27.8 package was overwritten with 27.11's.
+fn staged_build(
+    em: &Emitter,
+    source: &Path,
+    cat: &crate::catalog::App,
+    major: Option<u64>,
+    list: &crate::verified::List,
+) -> Option<(crate::feed::Build, crate::feed::Manifest, String)> {
+    let file = source.join(cat.sap).join("Application.json");
+    if !file.is_file() {
+        return None;
+    }
+    let name = cat.name.trim_end_matches(" (experimental)");
+    let read = || -> Result<_> {
+        let raw = fs::read_to_string(&file)?;
+        let (manifest, build) = crate::offline::read_manifest(source, cat.sap, cat.id)?;
+        Ok((build, manifest, raw))
+    };
+    let (mut build, manifest, raw) = match read() {
+        Ok(x) => x,
+        Err(e) => {
+            em.note(&format!("not using the {name} in --source: {e:#}"));
+            return None;
+        }
+    };
+    let base = crate::feed::plan(&build, &manifest, "en_US").base_version;
+    let why = if major.is_some_and(|m| m != crate::version::major(&build.product_version)) {
+        Some("another version was asked for (--version)".to_string())
+    } else {
+        list.blocked(&build.sap, &base, &build.product_version).map(|b| format!("it has a known problem on Neutron: {}", b.reason))
+    };
+    if let Some(why) = why {
+        em.note(&format!("not using the {name} {} in --source: {why}", build.product_version));
+        return None;
+    }
+    let verified = list.verified(&build.sap, &base, &build.product_version).is_some();
+    if !verified {
+        em.note(&format!("{name} {} is not yet tested by Neutron. There may be issues we are currently unaware of.", build.product_version));
+    }
+    build.verified = Some(verified);
+    Some((build, manifest, raw))
+}
+
+/// Whether the shared component `sap` is staged in `source`, complete by its own manifest and of the
+/// base version the app names. It need not be the newest build Adobe has.
+fn dependency_in(source: &Path, sap: &str, base: &str, language: &str) -> bool {
+    let Ok((manifest, build)) = crate::offline::read_manifest(source, sap, &sap.to_lowercase()) else { return false };
+    let plan = crate::feed::plan(&build, &manifest, language);
+    !plan.packages.is_empty()
+        && (base.is_empty() || crate::version::eq(&plan.base_version, base))
+        && missing_payloads(&plan, source).is_empty()
+}
+
 /// Make every component of `plan` present on disk and return where each one is (SAP -> the
 /// directory holding `<SAP>/`).
 ///
-/// Without a staged source everything goes to `products` (our cache). With `--source`, what is
-/// already there is used, and a component that is missing or incomplete is downloaded: into the
-/// source when it is writable, else beside it in the cache.
+/// Without a `--source` everything goes to the app's folder in the download cache (`cache`). With
+/// one, a component that is complete there is used from there, and any other is put together in its
+/// own cache folder (fetch_packages copies the packages the source does have, once checked). The
+/// source is only ever read.
 ///
 /// 🚨 `install --source` used to resolve the dependencies from the feed, name them all in the
 /// DriverInfo, and download none of them; a source made by `mudhut download` has no dependency
@@ -209,42 +297,39 @@ fn stage(
     plan: &DownloadPlan,
     raw_manifest: &str,
     dep_builds: &[crate::feed::Build],
-    products: &Path,
-    from_source: bool,
+    cache: &Path,
+    source: Option<&Path>,
 ) -> Result<BTreeMap<String, PathBuf>> {
     let mut roots = BTreeMap::new();
-    let writable = !from_source || is_writable(products);
-    let fallback = || -> Result<PathBuf> { cache_products_dir(plan) };
+    let fetch = |p: &DownloadPlan, raw: &str| -> Result<PathBuf> {
+        let dir = products_in(cache, if source.is_some() { p } else { plan });
+        if source.is_some() {
+            em.note(&format!("{} is not complete in --source; downloading what is missing into {}", p.sap, dir.display()));
+        }
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        write_application_json(&dir, &p.sap, raw)?;
+        fetch_packages(em, ledger, p, &dir)?;
+        Ok(dir)
+    };
 
     // The product itself.
-    let prod_root = if !from_source || writable { products.to_path_buf() } else { fallback()? };
-    let staged_already = from_source && products.join(&plan.sap).join("Application.json").is_file()
-        && missing_payloads(plan, products).is_empty();
-    if staged_already {
-        roots.insert(plan.sap.clone(), products.to_path_buf());
-    } else {
-        if from_source {
-            em.note(&format!("{} is not complete in --source; downloading it into {}", plan.sap, prod_root.display()));
-        }
-        fs::create_dir_all(&prod_root).with_context(|| format!("creating {}", prod_root.display()))?;
-        write_application_json(&prod_root, &plan.sap, raw_manifest)?;
-        fetch_packages(em, ledger, plan, &prod_root)?;
-        roots.insert(plan.sap.clone(), prod_root);
-    }
+    let root = match source.filter(|s| product_in(s, plan, raw_manifest)) {
+        Some(s) => s.to_path_buf(),
+        None => fetch(plan, raw_manifest)?,
+    };
+    roots.insert(plan.sap.clone(), root);
 
     // Each dependency component.
     for db in dep_builds {
-        let (manifest, raw) = crate::feed::fetch_manifest(em, ledger, db)?;
-        let dplan = crate::feed::plan(db, &manifest, &plan.language);
-        if from_source && products.join(&db.sap).join("Application.json").is_file() && missing_payloads(&dplan, products).is_empty() {
-            roots.insert(db.sap.clone(), products.to_path_buf());
-            continue;
-        }
-        let target = if writable { products.to_path_buf() } else { fallback()? };
-        fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
-        write_application_json(&target, &db.sap, &raw)?;
-        fetch_packages(em, ledger, &dplan, &target)?;
-        roots.insert(db.sap.clone(), target);
+        let base = plan.dependencies.iter().find(|d| d.sap == db.sap).map(|d| d.base_version.as_str()).unwrap_or("");
+        let root = match source.filter(|s| dependency_in(s, &db.sap, base, &plan.language)) {
+            Some(s) => s.to_path_buf(),
+            None => {
+                let (manifest, raw) = crate::feed::fetch_manifest(em, ledger, db)?;
+                fetch(&crate::feed::plan(db, &manifest, &plan.language), &raw)?
+            }
+        };
+        roots.insert(db.sap.clone(), root);
     }
     Ok(roots)
 }
@@ -262,18 +347,6 @@ pub(crate) fn missing_payloads(plan: &DownloadPlan, products: &Path) -> Vec<Stri
             }
         })
         .collect()
-}
-
-/// Whether `dir` can be written to (probe file, removed at once).
-pub(crate) fn is_writable(dir: &Path) -> bool {
-    let probe = dir.join(".mudhut-write-probe");
-    match fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
 }
 
 /// The shared install tail for the HDPIM-engine methods (`download` + `offline`):
@@ -474,8 +547,8 @@ fn check_space(prefix: &Path, cache: Option<&Path>, plan: &DownloadPlan) -> Resu
     require_space(prefix, cache, plan.total_bytes, unpacked, &format!("installing {}", plan.name))
 }
 
-/// The packages land in the download cache (`cache`; None for a caller-supplied `--source`, which
-/// needs no download) and the unpacked app in the prefix, which can be two filesystems. Each must
+/// The packages land in the download cache (`cache`; None when a caller-supplied `--source` has
+/// them all) and the unpacked app in the prefix, which can be two filesystems. Each must
 /// hold its share plus a 2 GB margin (the shared components, a few hundred MB, are not sized until
 /// staging), or one sum when they share a filesystem. `what` names the job in the message.
 pub(crate) fn require_space(prefix: &Path, cache: Option<&Path>, download: u64, unpacked: u64, what: &str) -> Result<()> {
@@ -517,11 +590,21 @@ pub(crate) fn cache_root() -> Option<PathBuf> {
 }
 
 pub(crate) fn cache_products_dir(plan: &DownloadPlan) -> Result<PathBuf> {
-    let base = xdg_dir("XDG_CACHE_HOME", ".cache").context("no HOME/XDG_CACHE_HOME for the download cache")?;
-    Ok(base
-        .join("mudhut")
-        .join(format!("{}-{}-{}", plan.sap, plan.product_version, plan.platform))
-        .join("products"))
+    Ok(products_in(&cache_root().context("no HOME/XDG_CACHE_HOME for the download cache")?, plan))
+}
+
+/// The plan's products dir under the cache folder `root`.
+fn products_in(root: &Path, plan: &DownloadPlan) -> PathBuf {
+    root.join(format!("{}-{}-{}", plan.sap, plan.product_version, plan.platform)).join("products")
+}
+
+/// Let fetch_packages reuse the packages in these products dirs (`find_reusable`).
+pub(crate) fn add_package_sources(dirs: &[PathBuf]) {
+    let mut v: Vec<PathBuf> = std::env::var_os("MUDHUT_PACKAGE_SOURCES").map(|x| std::env::split_paths(&x).collect()).unwrap_or_default();
+    v.extend(dirs.iter().cloned());
+    if let Ok(j) = std::env::join_paths(v) {
+        std::env::set_var("MUDHUT_PACKAGE_SOURCES", j);
+    }
 }
 
 /// Seed the just-installed app's shipped UI fonts (e.g. Adobe Clean, under
@@ -938,7 +1021,8 @@ pub fn fetch_packages(em: &Emitter, ledger: &Ledger, plan: &DownloadPlan, dest: 
             if validation.is_none() {
                 let _ = fs::remove_file(out.with_extension("part"));
             }
-            let _ = fs::remove_file(&out);
+            // `out` itself is left alone: download_one creates it only when it succeeds, so a file
+            // of that name is another build's package that was there before.
             return Err(e).with_context(|| format!("downloading {}", p.name));
         }
     }
@@ -1465,6 +1549,132 @@ mod remove_previous_tests {
     fn a_copied_previous_version_does_not_send_the_removal_to_an_older_one() {
         let apps = vec![app("premiere", 2025, "25.6.4.1", Managed::Hdpim), app("premiere", 2026, "26.5.2.5", Managed::AdoptNeeded)];
         assert_eq!(picked(&apps, ""), ["26.5.2.5"], "the copy is what the user was asked about; 2025 stays");
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use crate::feed::{Build, Manifest};
+
+    /// A manifest with one package of `size` bytes, as Adobe's Application.json has it.
+    fn manifest(sap: &str, build: &str, size: usize) -> String {
+        serde_json::json!({
+            "Name": "Photoshop", "SAPCode": sap, "ProductVersion": build, "BaseVersion": "27.0", "Platform": "win64", "BuildGuid": build,
+            "Packages": {"Package": [{"Type": "core", "PackageName": "Core", "PackageVersion": build, "DownloadSize": size,
+                                      "Path": format!("/{sap}/Core.zip")}]},
+        })
+        .to_string()
+    }
+
+    fn plan_of(raw: &str) -> DownloadPlan {
+        let m: Manifest = serde_json::from_str(raw).unwrap();
+        let b = Build { app_id: "photoshop".into(), sap: m.sap_code.clone(), feed_version: m.product_version.clone(),
+                        product_version: m.product_version.clone(), platform: "win64".into(), build_guid: "g".into(), verified: None, newest: None };
+        crate::feed::plan(&b, &m, "en_US")
+    }
+
+    /// `<dir>/<SAP>/Application.json` + its package.
+    fn put(dir: &Path, sap: &str, build: &str, size: usize) {
+        write_application_json(dir, sap, &manifest(sap, build, size)).unwrap();
+        fs::write(dir.join(sap).join("Core.zip"), vec![7u8; size]).unwrap();
+    }
+
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            if e.path().is_dir() {
+                out.extend(tree(&e.path()));
+            } else {
+                out.insert(e.path(), fs::read(e.path()).unwrap());
+            }
+        }
+        out
+    }
+
+    /// A ledger whose CDN answers every request with 404.
+    fn ledger() -> Ledger {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        serde_json::from_value(serde_json::json!({
+            "schema": 1, "updated": "", "endpoints": {"products_feed": at, "application_manifest": at, "cdn_base": at},
+            "headers": {}, "default_platform": "win64", "apps": {},
+        }))
+        .unwrap()
+    }
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mudhut-source-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run_stage(raw: &str, d: &Path, src: &Path) -> Result<BTreeMap<String, PathBuf>> {
+        stage(&Emitter::new(true), &ledger(), &plan_of(raw), raw, &[], &d.join("cache"), Some(src))
+    }
+
+    #[test]
+    fn a_source_folder_is_never_written_to() {
+        let d = dir("a");
+        let src = d.join("pkgs");
+        put(&src, "PHSP", "27.8.0.13", 100);
+        let before = tree(&src);
+        // Another build: its packages are not in the source, and downloading them fails.
+        assert!(run_stage(&manifest("PHSP", "27.11.0.26", 120), &d, &src).is_err());
+        assert!(tree(&src) == before, "the user's packages changed: {:?}", tree(&src).keys());
+        // Its own build is complete there and used as it is.
+        let roots = run_stage(&manifest("PHSP", "27.8.0.13", 100), &d, &src).unwrap();
+        assert_eq!(roots["PHSP"], src);
+        assert!(tree(&src) == before);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_build_in_the_source_is_the_one_installed() {
+        let d = dir("b");
+        put(&d, "PHSP", "27.8.0.13", 100);
+        let (em, cat) = (Emitter::new(true), crate::catalog::find("photoshop").unwrap());
+        let mut list = crate::verified::List::default();
+        let picked = |major, list: &crate::verified::List| staged_build(&em, &d, &cat, major, list).map(|(b, _, _)| b.product_version);
+        assert_eq!(picked(None, &list).as_deref(), Some("27.8.0.13"));
+        assert_eq!(picked(Some(27), &list).as_deref(), Some("27.8.0.13"));
+        assert_eq!(picked(Some(28), &list), None, "--version names another one");
+        let blocked = crate::verified::Blocked { build: "27.8.0.13".into(), reason: "x".into(), issue: None };
+        list.apps.entry("PHSP".into()).or_default().entry("27.0".into()).or_default().blocked.push(blocked);
+        assert_eq!(picked(None, &list), None, "a blocked build is never installed");
+        let other = crate::catalog::find("premiere").unwrap();
+        assert!(staged_build(&em, &d, &other, None, &list).is_none(), "nothing of Premiere Pro there");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_shared_component_in_the_source_is_used_when_complete_whatever_its_build() {
+        let d = dir("c");
+        put(&d, "ACR", "27.1.0.5", 50);
+        assert!(dependency_in(&d, "ACR", "27.0", "en_US"));
+        assert!(dependency_in(&d, "ACR", "", "en_US"));
+        assert!(!dependency_in(&d, "ACR", "26.0", "en_US"), "the app names another base version");
+        assert!(!dependency_in(&d, "COSY", "27.0", "en_US"));
+        fs::write(d.join("ACR/Core.zip"), b"cut short").unwrap();
+        assert!(!dependency_in(&d, "ACR", "27.0", "en_US"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_download_leaves_an_existing_package_alone() {
+        let d = dir("d");
+        put(&d, "PHSP", "27.8.0.13", 100);
+        let before = tree(&d);
+        assert!(fetch_packages(&Emitter::new(true), &ledger(), &plan_of(&manifest("PHSP", "27.11.0.26", 120)), &d).is_err());
+        assert!(tree(&d) == before);
+        let _ = fs::remove_dir_all(&d);
     }
 }
 
