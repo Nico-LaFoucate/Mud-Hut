@@ -409,6 +409,9 @@ pub(crate) fn uninstall_product(
     let expect = crate::hdpim::Expect { sap: old.sap.clone(), base, build: None };
     let r = crate::hdpim::run_hdpim(em, cfg, prefix, crate::hdpim::Op::Uninstall, &xml, &dir, &expect, cat);
     let _ = fs::remove_dir_all(&dir);
+    if r.is_ok() {
+        crate::snapshot::retire(prefix, old);
+    }
     r.map(|_| ())
 }
 

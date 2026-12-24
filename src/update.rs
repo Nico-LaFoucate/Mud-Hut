@@ -955,6 +955,7 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
         .into());
     };
     crate::snapshot::check_order(prefix, &meta)?;
+    crate::snapshot::check_unchanged(prefix, &dir, &meta)?;
     crate::snapshot::note_cut_off(prefix);
     let log = state::log_path(prefix);
     let _ = em.attach_log(&log);

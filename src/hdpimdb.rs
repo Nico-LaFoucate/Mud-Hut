@@ -261,7 +261,8 @@ pub mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let c = rusqlite::Connection::open(path).unwrap();
         c.execute_batch(
-            "CREATE TABLE product_installation_info ( SAPCode varchar(36), ProductVersion varchar(36), ProcessorFamily varchar(36), Status INT, constraint pk PRIMARY KEY (SAPCode, ProductVersion, ProcessorFamily) );
+            "PRAGMA synchronous = OFF;
+             CREATE TABLE product_installation_info ( SAPCode varchar(36), ProductVersion varchar(36), ProcessorFamily varchar(36), Status INT, constraint pk PRIMARY KEY (SAPCode, ProductVersion, ProcessorFamily) );
              CREATE TABLE package_installation_info ( SAPCode varchar(36), ProductVersion varchar(36), ProcessorFamily varchar(36), PackageName varchar(36), PackageVersion varchar(36), constraint pk PRIMARY KEY (SAPCode, ProductVersion, ProcessorFamily, PackageName, PackageVersion) );
              CREATE TABLE product_installation_meta_info ( SAPCode varchar(36), ProductVersion varchar(36), ProcessorFamily varchar(36), Key TEXT, Value TEXT, constraint pk PRIMARY KEY (SAPCode, ProductVersion, ProcessorFamily, Key) );
              CREATE TABLE package_installation_meta_info ( SAPCode varchar(36), ProductVersion varchar(36), ProcessorFamily varchar(36), PackageName  varchar(36), PackageVersion varchar(36), Key TEXT, Value TEXT, constraint pk PRIMARY KEY (SAPCode, ProductVersion, ProcessorFamily, PackageName, PackageVersion, Key) );",

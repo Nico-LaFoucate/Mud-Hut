@@ -70,7 +70,7 @@ pub struct Meta {
     /// "reflink" | "copy".
     pub mode: String,
     /// "creating" | "pre-update" | "committed" | "rolled-back" | "rollback-failed" (a restore began
-    /// and did not reach its end).
+    /// and did not reach its end) | "app-removed" (its app was uninstalled since).
     pub state: String,
     pub mudhut: String,
     pub entries: Vec<Entry>,
@@ -93,10 +93,19 @@ pub enum When {
 }
 
 impl When {
-    fn hives(self) -> &'static [&'static str] {
-        match self {
-            When::Now => HIVES,
-            When::Later => &["system.reg", "userdef.reg"],
+    /// The text a registry file gets. `saved`: before the update. `after`: when it finished, if
+    /// that was kept. None: leave the file alone.
+    fn hive(self, h: &str, saved: Vec<u8>, after: Option<Vec<u8>>, current: &[u8], sap: &str) -> Option<Vec<u8>> {
+        let whole = |t: &[u8]| t.starts_with(b"WINE REGISTRY");
+        match (self, h) {
+            // Sign-in is never rolled back: keep the Credential Manager sections that are in the
+            // prefix now (an account signed in after the snapshot stays signed in).
+            (When::Now, "user.reg") => Some(keep_current_sections(&saved, current, CREDENTIAL_MANAGER)),
+            (When::Now, _) => Some(saved),
+            // The user's own settings; only a file a power loss emptied is put back.
+            (When::Later, "user.reg") => (whole(&saved) && !whole(current)).then_some(saved),
+            (When::Later, _) if whole(&saved) && whole(current) => Some(undo_update(&saved, after.as_deref(), current, sap)),
+            (When::Later, _) => Some(saved),
         }
     }
 }
@@ -590,9 +599,12 @@ fn after_path(dir: &Path) -> PathBuf {
     dir.join("after").join("files.json")
 }
 
+/// The registry files whose state after the update is kept (`user.reg` is never put back later).
+const AFTER_HIVES: &[&str] = &["system.reg", "userdef.reg"];
+
 /// The update finished: the copy becomes what `mudhut rollback` puts back. The files the app
-/// folders hold now are listed beside it, so a rollback weeks later can tell the update's files
-/// from the ones the user added or changed since.
+/// folders hold now are listed beside it, with the machine-wide registry as it is now, so a
+/// rollback weeks later can tell the update's files and keys from the ones that came since.
 pub fn commit(prefix: &Path, dir: &Path, meta: &mut Meta) -> Result<()> {
     let mut files: BTreeMap<String, Stamp> = BTreeMap::new();
     for (_, e) in app_trees(meta) {
@@ -606,6 +618,9 @@ pub fn commit(prefix: &Path, dir: &Path, meta: &mut Meta) -> Result<()> {
     let list = after_path(dir);
     fs::create_dir_all(list.parent().unwrap_or(dir))?;
     write_whole(&list, &serde_json::to_vec(&files)?)?;
+    for h in AFTER_HIVES.iter().filter(|h| prefix.join(h).is_file()) {
+        copy_any(&prefix.join(h), &dir.join("after").join(h), false)?;
+    }
     meta.settled = Some(crate::clock::now_secs());
     meta.state = "committed".into();
     write_meta(dir, meta)
@@ -730,35 +745,84 @@ pub fn clear_incomplete(prefix: &Path) -> Vec<String> {
 /// as a section header prefix in `user.reg`.
 pub const CREDENTIAL_MANAGER: &[u8] = b"[Software\\\\Wine\\\\Credential Manager";
 
+/// A Wine registry file as (what is before the first section, the sections).
+fn sections(text: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut pre = Vec::new();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        if line.first() == Some(&b'[') {
+            out.push(Vec::new());
+        }
+        match out.last_mut() {
+            Some(sec) => sec.extend_from_slice(line),
+            None => pre.extend_from_slice(line),
+        }
+    }
+    (pre, out)
+}
+
+/// `system.reg` with one update of `sap` undone and everything else as it is now: programs, plug-ins
+/// and fonts installed since keep their keys. With `after` (the file when the update finished), a
+/// section nobody touched since goes back to `before`, and a section changed since stays. Without
+/// it (copies made by a Mud Hut up to 0.3.14, updates that were cut off) only Adobe's sections and
+/// the app's own Uninstall keys go back.
+fn undo_update(before: &[u8], after: Option<&[u8]>, current: &[u8], sap: &str) -> Vec<u8> {
+    fn key(sec: &[u8]) -> Vec<u8> {
+        let head = sec.split(|&b| b == b'\n').next().unwrap_or_default();
+        head[..head.iter().rposition(|&b| b == b']').unwrap_or(head.len())].to_ascii_lowercase()
+    }
+    // The values alone: the header's and `#time`'s times change without them.
+    fn values(sec: &[u8]) -> Vec<&[u8]> {
+        sec.split(|&b| b == b'\n').skip(1).filter(|l| !l.starts_with(b"#time=") && !l.trim_ascii().is_empty()).collect()
+    }
+    let own_key = format!("\\\\uninstall\\\\{}_", sap.to_lowercase()).into_bytes();
+    let has = |k: &[u8], what: &[u8]| k.windows(what.len()).any(|w| w == what);
+    let map = |t: &[u8]| -> BTreeMap<Vec<u8>, Vec<u8>> { sections(t).1.into_iter().map(|s| (key(&s), s)).collect() };
+    let (mut b, a) = (map(before), after.map(map));
+    let (pre, now) = sections(current);
+    let mut out = pre;
+    let mut put = |sec: &[u8]| {
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(sec);
+    };
+    for sec in &now {
+        let k = key(sec);
+        let old = b.remove(&k);
+        let undo = match &a {
+            Some(a) => a.get(&k).is_some_and(|a| values(a) == values(sec)),
+            None => has(&k, &own_key) || (old.is_some() && has(&k, b"adobe")),
+        };
+        match (undo, old) {
+            (false, _) => put(sec),
+            (true, Some(old)) => put(&old),
+            (true, None) => {} // the update created it
+        }
+    }
+    // Sections that are gone now: back when the update removed them, not when something did since.
+    for (k, old) in b {
+        if a.as_ref().is_none_or(|a| !a.contains_key(&k)) {
+            put(&old);
+        }
+    }
+    out
+}
+
 /// A Wine registry file with every section whose header starts with `prefix` taken from
 /// `current` instead of `saved`. Sections are a header line `[Key\\Path] <time>` plus the lines
 /// up to the next header; Wine reads them in any order. Bytes are kept as they are.
 pub fn keep_current_sections(saved: &[u8], current: &[u8], prefix: &[u8]) -> Vec<u8> {
-    fn sections(text: &[u8]) -> (Vec<u8>, Vec<(bool, Vec<u8>)>) {
-        // (preamble before the first section, [(is_match, section bytes)])
-        let mut pre = Vec::new();
-        let mut out: Vec<(bool, Vec<u8>)> = Vec::new();
-        for line in text.split_inclusive(|&b| b == b'\n') {
-            if line.first() == Some(&b'[') {
-                out.push((false, Vec::new()));
-            }
-            match out.last_mut() {
-                Some((_, sec)) => sec.extend_from_slice(line),
-                None => pre.extend_from_slice(line),
-            }
-        }
-        (pre, out)
-    }
     let (pre, saved_secs) = sections(saved);
     let (_, cur_secs) = sections(current);
     let is_match = |sec: &[u8]| sec.starts_with(prefix);
     let mut out = pre;
-    for (_, sec) in saved_secs.iter() {
+    for sec in saved_secs.iter() {
         if !is_match(sec) {
             out.extend_from_slice(sec);
         }
     }
-    for (_, sec) in cur_secs.iter() {
+    for sec in cur_secs.iter() {
         if is_match(sec) {
             if !out.ends_with(b"\n") {
                 out.push(b'\n');
@@ -854,21 +918,16 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, when: When) -> Result
     // Every folder is back: free what the failed or replaced version took before the registry is
     // written (a full disk is a common reason to be here).
     let _ = fs::remove_dir_all(&trash);
-    for h in when.hives() {
+    for h in HIVES {
         let s = dir.join("hives").join(h);
         if !s.is_file() {
             continue;
         }
-        let snap = fs::read(&s).with_context(|| format!("reading the saved {h}"))?;
-        let text = if *h == "user.reg" {
-            // Sign-in is never rolled back: keep the Credential Manager sections that are in the
-            // prefix now (an account signed in after the snapshot stays signed in).
-            let cur = fs::read(prefix.join(h)).unwrap_or_default();
-            keep_current_sections(&snap, &cur, CREDENTIAL_MANAGER)
-        } else {
-            snap
-        };
-        write_whole(&prefix.join(h), &text).with_context(|| format!("restoring {h}"))?;
+        let saved = fs::read(&s).with_context(|| format!("reading the saved {h}"))?;
+        let current = fs::read(prefix.join(h)).unwrap_or_default();
+        if let Some(text) = when.hive(h, saved, fs::read(dir.join("after").join(h)).ok(), &current, &meta.sap) {
+            write_whole(&prefix.join(h), &text).with_context(|| format!("restoring {h}"))?;
+        }
     }
     meta.state = "rolled-back".into();
     write_meta(dir, meta)?;
@@ -879,14 +938,107 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, when: When) -> Result
 /// `id` when given. One whose earlier restore failed can be tried again.
 pub fn pick(prefix: &Path, app: Option<&str>, id: Option<&str>) -> Option<(PathBuf, Meta)> {
     list(prefix).into_iter().rev().find(|(_, m)| {
-        (m.state == "committed" || m.unfinished()) && id.map(|s| s == m.id).unwrap_or(true) && app.map(|a| a == m.app).unwrap_or(true)
+        !app_gone(prefix, m) && (m.state == "committed" || m.unfinished()) && id.map(|s| s == m.id).unwrap_or(true) && app.map(|a| a == m.app).unwrap_or(true)
     })
+}
+
+/// Whether a record of Adobe's is the install `meta` belongs to (yearly versions sit side by side).
+fn is_own(meta: &Meta, p: &Product) -> bool {
+    let major = |v: &Option<String>| v.as_deref().map(crate::version::major);
+    let at = Some(crate::version::major(p.build().unwrap_or(&p.codex)));
+    p.sap == meta.sap && (major(&meta.from) == at || major(&meta.to) == at)
+}
+
+/// The app of a finished update is no longer in Adobe's record: it was removed since.
+fn app_gone(prefix: &Path, meta: &Meta) -> bool {
+    meta.state == "committed" && matches!(Db::read(prefix), Ok(Some(db)) if !db.products.iter().any(|p| is_own(meta, p)))
+}
+
+/// Adobe's uninstaller removed `product`: its copies are never put back again.
+pub fn retire(prefix: &Path, product: &Product) {
+    for (dir, mut m) in list(prefix) {
+        if is_own(&m, product) && (m.state == "committed" || m.unfinished()) {
+            m.state = "app-removed".into();
+            let _ = write_meta(&dir, &m);
+        }
+    }
+}
+
+/// Adobe's record as it was before the update: in the copy, or already swapped with the prefix's by
+/// a restore that was cut off.
+fn other_record(prefix: &Path, dir: &Path, meta: &Meta) -> Option<Db> {
+    let (i, caps) = meta.entries.iter().enumerate().find(|(_, e)| is_record(e) && e.rel.to_ascii_lowercase().ends_with("/caps"))?;
+    let trash = crate::state::dir(prefix).join("trash").join(&meta.id).join(format!("e{i}"));
+    for db in [dir.join("files").join(stored(&caps.rel)), trash].iter().map(|d| d.join("hdpim.db")).filter(|d| d.is_file()) {
+        return crate::hdpimdb::read_file(&db).ok();
+    }
+    (!caps.existed).then(|| Db { products: vec![] })
+}
+
+/// The Adobe apps installed, removed or updated in the prefix since the copy was made, as
+/// "After Effects 26.5 was installed". Putting the copy back would take Adobe's record of them away
+/// (or bring back one of an app that is gone). Empty when nothing did, or it cannot be told.
+pub fn changed_since(prefix: &Path, dir: &Path, meta: &Meta) -> Vec<String> {
+    let (Some(then), Ok(Some(now))) = (other_record(prefix, dir, meta), Db::read(prefix)) else { return vec![] };
+    let apps = crate::catalog::apps();
+    let rows = |db: &Db| -> BTreeMap<(&'static str, String), (String, bool)> {
+        db.products
+            .iter()
+            .filter_map(|p| {
+                let name = apps.iter().find(|a| a.sap == p.sap)?.name;
+                let build = p.build().unwrap_or(&p.codex).to_string();
+                Some(((name, p.base().unwrap_or(&p.codex).to_string()), (build, is_own(meta, p))))
+            })
+            .collect()
+    };
+    let (then, now) = (rows(&then), rows(&now));
+    let mut out = Vec::new();
+    for ((name, base), (build, own)) in &now {
+        let label = crate::version::label(build);
+        if *own {
+            if meta.state == "committed" && meta.to.as_deref().is_some_and(|t| !crate::version::eq(t, build)) {
+                out.push(format!("{name} was changed again, to {label},"));
+            }
+            continue;
+        }
+        match then.get(&(name, base.clone())) {
+            None => out.push(format!("{name} {label} was installed")),
+            Some((b, _)) if !crate::version::eq(b, build) => out.push(format!("{name} was updated to {label}")),
+            Some(_) => {}
+        }
+    }
+    for ((name, base), (build, own)) in &then {
+        if !own && !now.contains_key(&(name, base.clone())) {
+            out.push(format!("{name} {} was removed", crate::version::label(build)));
+        }
+    }
+    out
+}
+
+/// Refuse a rollback that would undo more than its own update.
+pub fn check_unchanged(prefix: &Path, dir: &Path, meta: &Meta) -> Result<()> {
+    let since = changed_since(prefix, dir, meta);
+    if since.is_empty() {
+        return Ok(());
+    }
+    let name = crate::catalog::find(&meta.app).map(|a| a.name).unwrap_or(&meta.app);
+    bail!(crate::failure::Failure::new(
+        "rollback-changed",
+        crate::failure::EX_FAIL,
+        format!(
+            "{} after this update of {name}. All Adobe apps in a prefix share one install record, so putting the earlier \
+             {name} back would damage that. Nothing was changed. An app that was installed since can be removed first \
+             (`mudhut remove`), then the rollback works.",
+            crate::busy::name_list(&since)
+        ),
+    )
+    .with("prefix_changed", false))
 }
 
 /// Whether `id` may be rolled back now: no later snapshot of this prefix is still in place.
 pub fn check_order(prefix: &Path, meta: &Meta) -> Result<()> {
     for (_, m) in list(prefix) {
-        if m.created_secs > meta.created_secs && (m.state == "committed" || m.unfinished()) {
+        if m.created_secs > meta.created_secs && (m.state == "committed" || m.unfinished()) && !app_gone(prefix, &m) {
             bail!(crate::failure::Failure::new(
                 "rollback-order",
                 crate::failure::EX_FAIL,
@@ -1259,6 +1411,84 @@ mod tests {
             assert_eq!(fs::read(kept.join("Plug-ins/mine.8bf")).unwrap(), b"plug-in", "{state}");
             assert_eq!(fs::read(kept.join("Plug-ins/script.jsx")).unwrap(), b"mine, version 2", "{state}");
             assert!(!kept.join("Adobe Audition.exe").exists(), "{state}: the replaced program file is not kept");
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+
+    /// Adobe's record in `p`, as (SAP code, base, build) rows.
+    fn record(p: &Path, rows: &[(&str, &str, &str)]) {
+        let metas: Vec<[(&str, &str); 2]> = rows.iter().map(|(_, base, build)| [("BaseVersion", *base), ("BuildVersion", *build)]).collect();
+        let rows: Vec<_> = rows.iter().zip(&metas).map(|((sap, _, build), m)| (*sap, *build, &m[..], &[][..])).collect();
+        crate::hdpimdb::tests::make_db(&p.join(crate::hdpimdb::DB_REL), &rows);
+    }
+
+    #[test]
+    fn a_rollback_never_takes_a_later_apps_record_away() {
+        let p = fixture();
+        let app = "drive_c/Program Files/Adobe/Adobe Audition 2026";
+        let old = ("AUDT", "26.0", "26.3.0.79");
+        let new = ("AUDT", "26.0", "26.5.0.82");
+        let pr = ("PPRO", "26.0", "26.3.0.93");
+        record(&p, &[old, pr]);
+        let (dir, mut meta) = create(&p, "audition", "AUDT", Some(old.2), Some(new.2), scope(&p, app, None, &[])).unwrap();
+        // A dependency of the update's own is no reason to refuse.
+        record(&p, &[new, pr, ("ACR", "18.0", "18.5.0.9")]);
+        commit(&p, &dir, &mut meta).unwrap();
+        check_unchanged(&p, &dir, &meta).unwrap();
+        let refused = |rows: &[(&str, &str, &str)], why: &str| {
+            record(&p, rows);
+            let e = check_unchanged(&p, &dir, &meta).unwrap_err();
+            assert_eq!(crate::failure::find(&e).unwrap().code, "rollback-changed");
+            assert!(format!("{e:#}").contains(why), "{e:#}");
+        };
+        refused(&[new, pr, ("AEFT", "26.0", "26.5.0.89")], "After Effects 26.5 was installed after this update of Audition");
+        refused(&[new], "Premiere Pro 26.3 was removed");
+        refused(&[new, ("PPRO", "26.0", "26.5.2.5")], "Premiere Pro was updated to 26.5.2");
+        refused(&[new, pr, ("AUDT", "27.0", "27.0.0.67")], "Audition 27.0 was installed");
+        refused(&[("AUDT", "26.0", "26.6.0.3"), pr], "Audition was changed again, to 26.6");
+        assert!(pick(&p, Some("audition"), None).is_some());
+        // Removed since: its copy is not offered any more, and does not hold up older ones.
+        record(&p, &[pr]);
+        assert!(pick(&p, None, None).is_none());
+        let mut older = meta.clone();
+        older.created_secs -= 10;
+        check_order(&p, &older).unwrap();
+        // Removed by Mud Hut: also not after the app is installed again.
+        record(&p, &[new, pr]);
+        let db = Db::read(&p).unwrap().unwrap();
+        retire(&p, db.product("PPRO", "26.0").unwrap());
+        assert!(pick(&p, None, None).is_some(), "another app's copy");
+        retire(&p, db.product("AUDT", "26.0").unwrap());
+        assert!(pick(&p, None, None).is_none());
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_later_rollback_keeps_the_registry_of_programs_installed_since() {
+        let sec = |k: &str, v: &str| format!("[{k}] 1\n#time=1\n\"V\"=\"{v}\"\n\n");
+        let hive = |s: &[(&str, &str)]| format!("WINE REGISTRY Version 2\n\n{}", s.iter().map(|(k, v)| sec(k, v)).collect::<String>());
+        let (run, un) = ("Software\\\\Adobe\\\\Audition", "Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\AUDT_26");
+        let (old_un, new_un) = (format!("{un}_3"), format!("{un}_5"));
+        let before = hive(&[(run, "26.3"), (&old_un, "26.3"), ("Software\\\\Fonts", "a"), ("Software\\\\Tool", "1")]);
+        let after = hive(&[(run, "26.5"), (&new_un, "26.5"), ("Software\\\\Fonts", "a"), ("Software\\\\Tool", "1")]);
+        // Since: a font, a new program, and Tool was uninstalled.
+        let now = hive(&[(run, "26.5"), (&new_un, "26.5"), ("Software\\\\Fonts", "a, b"), ("Software\\\\FL", "x")]).replace("] 1\n#time=1\n", "] 9\n#time=9\n");
+        for listed in [true, false] {
+            let p = fixture();
+            fs::write(p.join("system.reg"), &before).unwrap();
+            let (_, dir, mut meta) = updated(&p);
+            fs::write(p.join("system.reg"), &after).unwrap();
+            if listed {
+                commit(&p, &dir, &mut meta).unwrap();
+            }
+            fs::write(p.join("system.reg"), &now).unwrap();
+            restore(&p, &dir, &mut meta, When::Later).unwrap();
+            let t = fs::read_to_string(p.join("system.reg")).unwrap();
+            assert!(t.contains("\"26.3\"") && !t.contains("\"26.5\""), "the update is undone ({listed}): {t}");
+            assert!(t.contains(&old_un) && !t.contains(&new_un), "{t}");
+            assert!(t.contains("\"a, b\"") && t.contains("\\FL]"), "what came since stays ({listed}): {t}");
+            assert_eq!(t.contains("\\Tool]"), !listed, "{t}");
+            assert!(t.starts_with("WINE REGISTRY Version 2\n"));
             let _ = fs::remove_dir_all(&p);
         }
     }
