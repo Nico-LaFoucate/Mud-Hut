@@ -540,6 +540,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         let _ = std::fs::rename(&log, log.with_extension("log.1"));
         let _ = em.attach_log(&log);
         std::env::set_var("MUDHUT_HDPIM_LOG_DIR", state::logs_dir(prefix));
+        crate::snapshot::clear_incomplete(prefix);
     }
     let mut st = state::read_state(prefix);
 
@@ -1022,7 +1023,8 @@ pub fn cmd_snapshots(em: &Emitter, prefix_s: &str, prune: bool, keep: usize) -> 
     let mut removed = Vec::new();
     if prune {
         let _lock = state::lock(prefix, "snapshots")?;
-        removed = crate::snapshot::prune(prefix, None, keep, None);
+        removed = crate::snapshot::clear_incomplete(prefix);
+        removed.extend(crate::snapshot::prune(prefix, None, keep, None));
     }
     let rows: Vec<Value> = crate::snapshot::list(prefix)
         .into_iter()

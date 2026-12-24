@@ -414,20 +414,29 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 // ---------------------------------------------------------------- create / restore
 
 /// Take a snapshot of `entries` + the hives. The prefix's wine session must be ended (the
-/// caller quiesces it). `mode`: None = reflink if possible, else copy if space allows.
+/// caller quiesces it). `mode`: None = reflink if possible, else copy if space allows. A copy
+/// that fails half-way is deleted: the update has changed nothing yet.
 pub fn create(prefix: &Path, app: &str, sap: &str, from: Option<&str>, to: Option<&str>, entries: Vec<Entry>) -> Result<(PathBuf, Meta)> {
     let now = crate::clock::now_secs();
     let id = format!("{}-{}-{}", crate::clock::stamp(now), sap, from.unwrap_or("unknown"));
     let dir = root(prefix).join(&id);
+    let r = create_in(prefix, &dir, id, now, app, sap, from, to, entries);
+    if r.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    r.map(|m| (dir, m))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in(prefix: &Path, dir: &Path, id: String, now: u64, app: &str, sap: &str, from: Option<&str>, to: Option<&str>, entries: Vec<Entry>) -> Result<Meta> {
     fs::create_dir_all(dir.join("files")).with_context(|| format!("creating {}", dir.display()))?;
-    let reflink = reflink_works(&dir);
+    let reflink = reflink_works(dir);
     if !reflink {
         let need: u64 = entries.iter().map(|e| size_of(&prefix.join(&e.rel))).sum::<u64>()
             + HIVES.iter().map(|h| size_of(&prefix.join(h))).sum::<u64>();
-        let free = free_bytes(&dir).unwrap_or(0);
+        let free = free_bytes(dir).unwrap_or(0);
         let margin = 2u64 << 30;
         if free < need + margin {
-            let _ = fs::remove_dir_all(&dir);
             return Err(crate::failure::Failure::new(
                 "snapshot-space",
                 crate::failure::EX_DISK,
@@ -444,7 +453,7 @@ pub fn create(prefix: &Path, app: &str, sap: &str, from: Option<&str>, to: Optio
     }
     let mut meta = Meta {
         schema: 1,
-        id: id.clone(),
+        id,
         created: crate::clock::rfc3339(now),
         created_secs: now,
         app: app.into(),
@@ -457,7 +466,7 @@ pub fn create(prefix: &Path, app: &str, sap: &str, from: Option<&str>, to: Optio
         entries: vec![],
         hives: vec![],
     };
-    write_meta(&dir, &meta)?;
+    write_meta(dir, &meta)?;
     for mut e in entries {
         let src = prefix.join(&e.rel);
         e.existed = fs::symlink_metadata(&src).is_ok();
@@ -477,8 +486,30 @@ pub fn create(prefix: &Path, app: &str, sap: &str, from: Option<&str>, to: Optio
         }
     }
     meta.state = "pre-update".into();
-    write_meta(&dir, &meta)?;
-    Ok((dir, meta))
+    write_meta(dir, &meta)?;
+    Ok(meta)
+}
+
+/// Delete the copies that were never finished (Mud Hut was stopped while it made them): the update
+/// they were for had changed nothing yet, so they have no use, and on a disk without reflinks each
+/// is several GB. The caller holds the prefix's job lock, so none is being made now.
+pub fn clear_incomplete(prefix: &Path) -> Vec<String> {
+    let mut removed = Vec::new();
+    for e in fs::read_dir(root(prefix)).into_iter().flatten().flatten() {
+        let d = e.path();
+        if !d.is_dir() {
+            continue;
+        }
+        // A record that is there but cannot be read is left alone: the copy may be whole.
+        let useless = match fs::read_to_string(meta_path(&d)) {
+            Ok(t) => serde_json::from_str::<Meta>(&t).is_ok_and(|m| m.state == "creating"),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if useless && fs::remove_dir_all(&d).is_ok() {
+            removed.push(e.file_name().to_string_lossy().to_string());
+        }
+    }
+    removed
 }
 
 /// Where Wine keeps Windows Credential Manager entries (Adobe's signed-in account among them),
@@ -849,6 +880,34 @@ mod tests {
         assert_eq!(fs::read(p.join(app).join("Adobe Audition.exe")).unwrap(), b"old exe");
         assert_eq!(fs::read(p.join("system.reg")).unwrap(), b"old system");
         assert!(pick(&p, Some("audition"), None).is_none(), "used up");
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn a_copy_that_was_not_finished_does_not_stay() {
+        let p = fixture();
+        let app = "drive_c/Program Files/Adobe/Adobe Audition 2026";
+        let e = || scope(&p, app, None, &[]);
+        // A file that cannot be copied: the copy fails and leaves nothing.
+        let locked = p.join(app).join("unreadable.dat");
+        fs::write(&locked, b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0)).unwrap();
+        assert!(create(&p, "audition", "AUDT", Some("a"), Some("b"), e()).is_err());
+        assert_eq!(fs::read_dir(root(&p)).unwrap().count(), 0, "a failed copy is deleted");
+        fs::remove_file(&locked).unwrap();
+        // Killed while copying: its record still says so, or was never written.
+        let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), e()).unwrap();
+        meta.state = "creating".into();
+        write_meta(&dir, &meta).unwrap();
+        fs::create_dir_all(root(&p).join("no-record/files")).unwrap();
+        // These two are kept: a finished copy, and one whose record cannot be read.
+        let (good, _) = create(&p, "photoshop", "PHSP", Some("c"), Some("d"), e()).unwrap();
+        fs::create_dir_all(root(&p).join("unreadable/files")).unwrap();
+        fs::write(root(&p).join("unreadable/snapshot.json"), b"").unwrap();
+        let mut gone = clear_incomplete(&p);
+        gone.sort();
+        assert_eq!(gone, vec![meta.id.clone(), "no-record".to_string()]);
+        assert!(good.is_dir() && root(&p).join("unreadable").is_dir() && !dir.exists());
         let _ = fs::remove_dir_all(&p);
     }
 
