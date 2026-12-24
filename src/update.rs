@@ -76,6 +76,14 @@ struct Job {
     in_use: crate::cacheuse::InUse,
 }
 
+impl Job {
+    /// How much of `download_bytes` an earlier try left in the cache: it needs no more space.
+    fn bytes_on_disk(&self) -> u64 {
+        let plans = self.plan.iter().chain(self.adopt_plan.iter().map(|(p, _)| p)).chain(self.deps.iter().map(|(p, _)| p));
+        plans.filter_map(|p| Some(crate::download::bytes_on_disk(p, &crate::download::cache_products_dir(p).ok()?))).sum()
+    }
+}
+
 /// The outcome of one app, as the `app_result` event and the terminal result's `apps[]`.
 #[derive(Debug, Clone)]
 struct Outcome {
@@ -656,7 +664,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     // differ: checking only the prefix's missed a full home holding ~/.cache), before anything is
     // fetched.
     if !jobs.is_empty() {
-        let download: u64 = jobs.iter().map(|j| j.download_bytes).sum();
+        let download: u64 = jobs.iter().map(|j| j.download_bytes.saturating_sub(j.bytes_on_disk())).sum();
         let unpacked: u64 = jobs.iter().map(|j| j.extract_bytes).sum();
         crate::download::require_space(prefix, crate::download::cache_root().as_deref(), download, unpacked, "the update")?;
     }

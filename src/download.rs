@@ -323,6 +323,19 @@ fn stage(
     Ok(roots)
 }
 
+/// How much of the plan's download is in `products` already, from an earlier try: the packages
+/// fetch_packages skips, and the `.part` files it resumes (or starts over, which frees them).
+pub(crate) fn bytes_on_disk(plan: &DownloadPlan, products: &Path) -> u64 {
+    plan.packages
+        .iter()
+        .map(|p| {
+            let file = products.join(&p.sap).join(p.path.rsplit('/').next().unwrap_or(p.path.as_str()));
+            let len = |f: &Path| fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            if len(&file) == p.bytes { p.bytes } else { len(&file.with_extension("part")).min(p.bytes) }
+        })
+        .sum()
+}
+
 /// The planned payload files NOT present (at their expected size) under `<products>/<SAP>/`.
 pub(crate) fn missing_payloads(plan: &DownloadPlan, products: &Path) -> Vec<String> {
     plan.packages
@@ -534,10 +547,12 @@ fn existing(p: &Path) -> PathBuf {
     cur
 }
 
-/// Free space for an install, before anything is fetched (see `require_space`).
+/// Free space for an install, before anything is fetched (see `require_space`). What an earlier
+/// try left in the cache already takes its space: counting it again refused a retry that fits.
 fn check_space(prefix: &Path, cache: Option<&Path>, plan: &DownloadPlan) -> Result<()> {
     let unpacked: u64 = plan.packages.iter().map(|x| if x.extract_bytes > 0 { x.extract_bytes } else { x.bytes * 2 }).sum();
-    require_space(prefix, cache, plan.total_bytes, unpacked, &format!("installing {}", plan.name))
+    let download = plan.total_bytes.saturating_sub(cache.map(|c| bytes_on_disk(plan, c)).unwrap_or(0));
+    require_space(prefix, cache, download, unpacked, &format!("installing {}", plan.name))
 }
 
 /// The packages land in the download cache (`cache`; None when a caller-supplied `--source` has
@@ -1499,6 +1514,48 @@ mod install_checks {
         let e = check_space(&dir, Some(&cache), &plan("26.3.0.93", u64::MAX / 8)).unwrap_err();
         assert!(format!("{e:#}").contains("Not enough free disk space"), "{e:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod kept_download_tests {
+    use super::*;
+
+    fn plan(sizes: &[(&str, u64)]) -> DownloadPlan {
+        DownloadPlan {
+            app: "premiere".into(), sap: "PPRO".into(), name: "Adobe Premiere Pro".into(),
+            product_version: "26.5.2.5".into(), base_version: "26.0".into(), platform: "win64".into(),
+            build_guid: "g".into(), language: "en_US".into(),
+            packages: sizes.iter().map(|(name, bytes)| crate::feed::PlannedPackage {
+                sap: "PPRO".into(), name: name.to_string(), version: "26.5.2.5".into(), module: None,
+                extract_bytes: 1, kind: "core".into(), bytes: *bytes, path: format!("/PPRO/{name}.zip"),
+                package_hash_key: String::new(), validation_url: String::new(),
+            }).collect(),
+            total_bytes: sizes.iter().map(|s| s.1).sum(), dependencies: vec![], modules: vec![], skipped_modules: vec![], skipped_bytes: 0,
+        }
+    }
+
+    /// A file of `len` bytes that takes no space.
+    fn sparse(p: &Path, len: u64) {
+        File::create(p).unwrap().set_len(len).unwrap();
+    }
+
+    #[test]
+    fn a_retry_needs_space_only_for_what_is_not_downloaded_yet() {
+        let d = std::env::temp_dir().join(format!("mudhut-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let products = d.join("cache/PPRO-26.5.2.5-win64/products");
+        fs::create_dir_all(products.join("PPRO")).unwrap();
+        // More than is free, so the check passes only when what is there is not counted again.
+        let big = crate::snapshot::free_bytes(&d).unwrap();
+        let p = plan(&[("done", 1000), ("cut", big), ("other", 1000), ("none", 1000)]);
+        assert!(check_space(&d, Some(&products), &p).is_err());
+        sparse(&products.join("PPRO/done.zip"), 1000);
+        sparse(&products.join("PPRO/cut.part"), big - 500);
+        sparse(&products.join("PPRO/other.zip"), 900); // another build's: it is downloaded again
+        assert_eq!(bytes_on_disk(&p, &products), 1000 + big - 500);
+        check_space(&d, Some(&products), &p).unwrap();
+        let _ = fs::remove_dir_all(&d);
     }
 }
 
