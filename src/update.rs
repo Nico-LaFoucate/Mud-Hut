@@ -662,6 +662,27 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         return Ok(());
     }
 
+    // What the rollback copy of a job holds: the app, Adobe's records, and what its shared parts own.
+    let copy_scope = |j: &Job| {
+        let rel = j.app.install_dir.strip_prefix(prefix).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let dep_recs: Vec<&crate::hdpimdb::Product> = j
+            .deps
+            .iter()
+            .filter_map(|(d, _)| inv.db.as_ref().and_then(|db| db.product(&d.sap, &d.base_version)))
+            .collect();
+        crate::snapshot::scope(prefix, &rel, j.app.record(inv.db.as_ref()), &dep_recs)
+    };
+    // An app whose copy cannot be kept is refused before its download, not after it.
+    if !o.no_snapshot {
+        jobs.retain(|j| match crate::snapshot::check_place(prefix, &copy_scope(j)) {
+            Ok(()) => true,
+            Err(e) => {
+                push(em, &mut outcomes, fail_outcome(&j.app.id, j.from.clone(), Some(j.target.product_version.clone()), &e));
+                false
+            }
+        });
+    }
+
     // Disk: the download in the cache's filesystem and the unpacked size in the prefix's (they can
     // differ: checking only the prefix's missed a full home holding ~/.cache), before anything is
     // fetched.
@@ -719,18 +740,11 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
             push(em, &mut outcomes, fail_outcome(&j.app.id, j.from.clone(), Some(j.target.product_version.clone()), &e));
             continue;
         }
-        let rel = j.app.install_dir.strip_prefix(prefix).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        let rec = j.app.record(inv.db.as_ref());
-        let dep_recs: Vec<&crate::hdpimdb::Product> = j
-            .deps
-            .iter()
-            .filter_map(|(d, _)| inv.db.as_ref().and_then(|db| db.product(&d.sap, &d.base_version)))
-            .collect();
         let snap = if o.no_snapshot {
             None
         } else {
             em.progress("snapshot", 10, "keeping a copy of the current version for rollback");
-            match crate::snapshot::create(prefix, &j.app.id, &j.app.sap, j.from.as_deref(), Some(&j.target.product_version), crate::snapshot::scope(prefix, &rel, rec, &dep_recs)) {
+            match crate::snapshot::create(prefix, &j.app.id, &j.app.sap, j.from.as_deref(), Some(&j.target.product_version), copy_scope(j)) {
                 Ok(s) => {
                     em.progress("snapshot", 100, &format!("snapshot {} ({})", s.1.id, s.1.mode));
                     Some(s)

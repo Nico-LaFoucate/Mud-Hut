@@ -352,7 +352,12 @@ fn clone_file(src: &Path, dst: &Path, reflink: bool) -> std::io::Result<u64> {
         let s = fs::File::open(src)?;
         let d = fs::OpenOptions::new().write(true).create(true).truncate(true).open(dst)?;
         if unsafe { libc::ioctl(d.as_raw_fd(), FICLONE as _, s.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            let e = std::io::Error::last_os_error();
+            // On another drive (a Documents folder linked there): a real copy.
+            if e.raw_os_error() != Some(libc::EXDEV) {
+                return Err(e);
+            }
+            fs::copy(src, dst)?;
         }
     } else {
         fs::copy(src, dst)?;
@@ -396,6 +401,53 @@ fn copy_any(src: &Path, dst: &Path, reflink: bool) -> Result<(u64, u64)> {
     Ok((n, bytes))
 }
 
+/// Rename `src` to `dst`, copying when they are on different drives. `dst` never holds a part.
+fn move_any(src: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(src, dst) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let tmp = free_name(&dst.with_file_name(format!("{}.mudhut-part", dst.file_name().unwrap_or_default().to_string_lossy())));
+            let r = copy_any(src, &tmp, false).and_then(|_| Ok(fs::rename(&tmp, dst)?));
+            if r.is_err() {
+                let _ = if tmp.is_dir() { fs::remove_dir_all(&tmp) } else { fs::remove_file(&tmp) };
+                return r;
+            }
+            if fs::symlink_metadata(src)?.is_dir() { fs::remove_dir_all(src)? } else { fs::remove_file(src)? }
+            Ok(())
+        }
+        r => Ok(r?),
+    }
+}
+
+/// An app folder or Adobe's records: what a rollback must be able to put back whole.
+fn is_program_tree(e: &Entry) -> bool {
+    e.kind == "tree" && e.rel.to_ascii_lowercase().starts_with("drive_c/program files")
+}
+
+/// Refuse a folder that cannot be kept and put back: a link (the copy would hold the link, not the
+/// app) or one on another drive than the copies (putting it back is a rename).
+pub fn check_place(prefix: &Path, entries: &[Entry]) -> Result<()> {
+    let home = fs::metadata(crate::state::dir(prefix)).or_else(|_| fs::metadata(prefix))?.dev();
+    for e in entries.iter().filter(|e| is_program_tree(e)) {
+        let path = prefix.join(&e.rel);
+        let link = fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
+        let away = path.ancestors().find_map(|a| fs::metadata(a).ok()).is_some_and(|m| m.dev() != home);
+        if link || away {
+            bail!(crate::failure::Failure::new(
+                "snapshot-linked",
+                crate::failure::EX_FAIL,
+                format!(
+                    "{} is {}, so a copy for rolling back cannot be kept. Move the folder itself back into the prefix, \
+                     or turn off the rollback copy in the update settings. Nothing was changed.",
+                    path.display(),
+                    if link { "a link to another folder" } else { "on another drive than the prefix" }
+                ),
+            )
+            .with("prefix_changed", false));
+        }
+    }
+    Ok(())
+}
+
 /// Logical size of a file or tree (for the copy-mode space check).
 pub fn size_of(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
@@ -420,6 +472,7 @@ pub fn create(prefix: &Path, app: &str, sap: &str, from: Option<&str>, to: Optio
     let now = crate::clock::now_secs();
     let id = format!("{}-{}-{}", crate::clock::stamp(now), sap, from.unwrap_or("unknown"));
     let dir = root(prefix).join(&id);
+    check_place(prefix, &entries)?;
     let r = create_in(prefix, &dir, id, now, app, sap, from, to, entries);
     if r.is_err() {
         let _ = fs::remove_dir_all(&dir);
@@ -576,6 +629,18 @@ fn free_name(path: &Path) -> PathBuf {
 /// meets the first one's folders there, and entries that are back already are left alone.
 pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Result<Vec<String>> {
     let mut notes = Vec::new();
+    // A Mud Hut up to 0.3.14 kept only the link of an app folder that is one.
+    if let Some(e) = meta.entries.iter().find(|e| is_program_tree(e) && dir.join("files").join(stored(&e.rel)).is_symlink()) {
+        bail!(crate::failure::Failure::new(
+            "snapshot-linked",
+            crate::failure::EX_FAIL,
+            format!(
+                "{} is a link to another folder, and the copy holds only that link, not the app. The earlier version cannot be put back.",
+                prefix.join(&e.rel).display()
+            ),
+        )
+        .with("prefix_changed", false));
+    }
     let trash = crate::state::dir(prefix).join("trash").join(&meta.id);
     fs::create_dir_all(&trash)?;
     // Said before anything moves: a run that fails or is cut off is then taken up again by
@@ -592,7 +657,7 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
                     if let Some(p) = cur.parent() {
                         fs::create_dir_all(p)?;
                     }
-                    fs::rename(&snap, &cur).with_context(|| format!("restoring {}", e.rel))?;
+                    move_any(&snap, &cur).with_context(|| format!("restoring {}", e.rel))?;
                     notes.push(format!("restored the preference folder {}", e.rel));
                 }
             }
@@ -605,13 +670,13 @@ pub fn restore(prefix: &Path, dir: &Path, meta: &mut Meta, hives: &[&str]) -> Re
                 }
                 if fs::symlink_metadata(&cur).is_ok() {
                     let t = free_name(&trash.join(format!("e{i}")));
-                    fs::rename(&cur, &t).with_context(|| format!("moving aside {}", e.rel))?;
+                    move_any(&cur, &t).with_context(|| format!("moving aside {}", e.rel))?;
                 }
                 if e.existed {
                     if let Some(p) = cur.parent() {
                         fs::create_dir_all(p)?;
                     }
-                    fs::rename(&snap, &cur).with_context(|| format!("restoring {}", e.rel))?;
+                    move_any(&snap, &cur).with_context(|| format!("restoring {}", e.rel))?;
                 }
             }
         }
@@ -909,6 +974,62 @@ mod tests {
         assert_eq!(gone, vec![meta.id.clone(), "no-record".to_string()]);
         assert!(good.is_dir() && root(&p).join("unreadable").is_dir() && !dir.exists());
         let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn an_app_folder_that_is_a_link_is_refused_not_half_kept() {
+        let p = fixture();
+        let app = "drive_c/Program Files/Adobe/Adobe Audition 2026";
+        let real = p.join("another-drive");
+        fs::rename(p.join(app), &real).unwrap();
+        std::os::unix::fs::symlink(&real, p.join(app)).unwrap();
+        let e = create(&p, "audition", "AUDT", Some("a"), Some("b"), scope(&p, app, None, &[])).unwrap_err();
+        assert_eq!(crate::failure::find(&e).unwrap().code, "snapshot-linked", "{e:#}");
+        assert!(list(&p).is_empty());
+        // A copy an older Mud Hut made of it holds the link: never reported as put back.
+        fs::remove_file(p.join(app)).unwrap();
+        fs::create_dir_all(p.join(app)).unwrap();
+        let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), scope(&p, app, None, &[])).unwrap();
+        for d in [p.join(app), dir.join("files").join(stored(app))] {
+            fs::remove_dir(&d).unwrap();
+            std::os::unix::fs::symlink(&real, &d).unwrap();
+        }
+        fs::write(real.join("Adobe Audition.exe"), b"half updated").unwrap();
+        assert!(restore(&p, &dir, &mut meta, HIVES).is_err());
+        assert_eq!(meta.state, "pre-update");
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn folders_on_another_drive() {
+        let p = fixture();
+        let away = PathBuf::from("/dev/shm").join(p.file_name().unwrap());
+        if fs::create_dir_all(away.join("Adobe/Adobe Audition 2026")).is_err()
+            || fs::metadata(&away).unwrap().dev() == fs::metadata(&p).unwrap().dev()
+        {
+            return; // this machine has no second drive to test with
+        }
+        // The user's Documents linked to it: kept and put back by copying.
+        fs::create_dir_all(away.join("Docs/Adobe/Audition")).unwrap();
+        fs::write(away.join("Docs/Adobe/Audition/p.txt"), b"mine").unwrap();
+        fs::write(away.join("Docs/Adobe/shared.txt"), b"before").unwrap();
+        std::os::unix::fs::symlink(away.join("Docs"), p.join("drive_c/users/me/Documents")).unwrap();
+        let docs = "drive_c/users/me/Documents/Adobe";
+        let entry = |rel: String, kind: &str| Entry { rel, kind: kind.into(), existed: false, files: 0, bytes: 0 };
+        let entries = vec![entry(format!("{docs}/Audition"), "prefs"), entry(format!("{docs}/shared.txt"), "file")];
+        let (dir, mut meta) = create(&p, "audition", "AUDT", Some("a"), Some("b"), entries).unwrap();
+        fs::remove_dir_all(away.join("Docs/Adobe/Audition")).unwrap();
+        fs::write(away.join("Docs/Adobe/shared.txt"), b"after").unwrap();
+        restore(&p, &dir, &mut meta, HIVES).unwrap();
+        assert_eq!(fs::read(p.join(docs).join("Audition/p.txt")).unwrap(), b"mine");
+        assert_eq!(fs::read(p.join(docs).join("shared.txt")).unwrap(), b"before");
+        // The whole Adobe folder linked to it: refused before anything is copied.
+        fs::remove_dir_all(p.join("drive_c/Program Files/Adobe")).unwrap();
+        std::os::unix::fs::symlink(away.join("Adobe"), p.join("drive_c/Program Files/Adobe")).unwrap();
+        let e = check_place(&p, &scope(&p, "drive_c/Program Files/Adobe/Adobe Audition 2026", None, &[])).unwrap_err();
+        assert!(format!("{e:#}").contains("on another drive"), "{e:#}");
+        let _ = fs::remove_dir_all(&p);
+        let _ = fs::remove_dir_all(&away);
     }
 
     #[test]
