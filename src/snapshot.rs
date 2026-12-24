@@ -105,7 +105,8 @@ impl When {
             // The user's own settings; only a file a power loss emptied is put back.
             (When::Later, "user.reg") => (whole(&saved) && !whole(current)).then_some(saved),
             (When::Later, _) if whole(&saved) && whole(current) => Some(undo_update(&saved, after.as_deref(), current, sap)),
-            (When::Later, _) => Some(saved),
+            // Never a saved file that is damaged itself over one that is whole.
+            (When::Later, _) => whole(&saved).then_some(saved),
         }
     }
 }
@@ -572,6 +573,11 @@ fn create_in(prefix: &Path, dir: &Path, id: String, now: u64, app: &str, sap: &s
             meta.hives.push(h.to_string());
         }
     }
+    // The copy has to be on the disk before its record says that it is complete: after a power loss
+    // it is what the next job puts back.
+    if let Ok(d) = fs::File::open(dir) {
+        unsafe { libc::syncfs(d.as_raw_fd()) };
+    }
     meta.state = "pre-update".into();
     write_meta(dir, &meta)?;
     Ok(meta)
@@ -765,7 +771,7 @@ fn sections(text: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
 /// and fonts installed since keep their keys. With `after` (the file when the update finished), a
 /// section nobody touched since goes back to `before`, and a section changed since stays. Without
 /// it (copies made by a Mud Hut up to 0.3.14, updates that were cut off) only Adobe's sections and
-/// the app's own Uninstall keys go back.
+/// the app's own Uninstall keys go back, and every section that is gone comes back.
 fn undo_update(before: &[u8], after: Option<&[u8]>, current: &[u8], sap: &str) -> Vec<u8> {
     fn key(sec: &[u8]) -> Vec<u8> {
         let head = sec.split(|&b| b == b'\n').next().unwrap_or_default();
@@ -844,8 +850,8 @@ fn free_name(path: &Path) -> PathBuf {
     p
 }
 
-/// Put a snapshot back (`when`: see [`When`]). Returns notes for the user. The prefix's wine session must be ended. Consumes the snapshot's trees (they are renamed
-/// into place).
+/// Put a snapshot back (`when`: see [`When`]). Returns notes for the user. The prefix's wine session
+/// must be ended. Consumes the snapshot's trees (they are renamed into place).
 ///
 /// It can be run again after it was cut off or failed: what it moves aside goes to
 /// `.mudhut/trash/<id>/e<entry number>` under a name that is still free, so a second run never
@@ -1531,6 +1537,23 @@ mod tests {
             assert!(t.starts_with("WINE REGISTRY Version 2\n"));
             let _ = fs::remove_dir_all(&p);
         }
+    }
+
+    #[test]
+    fn a_damaged_saved_registry_never_replaces_a_whole_one() {
+        let p = fixture();
+        let (_, dir, mut meta) = updated(&p);
+        let now = "WINE REGISTRY Version 2\n\n[Software\\\\FL] 1\n\"V\"=\"x\"\n\n";
+        for h in HIVES {
+            fs::write(p.join(h), now).unwrap();
+            // What a power loss right after the copy was made can leave of it.
+            fs::write(dir.join("hives").join(h), b"").unwrap();
+        }
+        restore(&p, &dir, &mut meta, When::Later).unwrap();
+        for h in HIVES {
+            assert_eq!(fs::read_to_string(p.join(h)).unwrap(), now, "{h}");
+        }
+        let _ = fs::remove_dir_all(&p);
     }
 
     #[test]
