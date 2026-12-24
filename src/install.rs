@@ -78,16 +78,7 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
         bail!("nothing to install (no items acquired)");
     }
 
-    // Build the staging plan: each source path relative to the acquisition base.
-    let mut items = Vec::new();
-    let mut total_bytes = 0u64;
-    for s in &acq.item_srcs {
-        let rel = s.strip_prefix(&acq.base).unwrap_or(s);
-        let dst = prefix.join("drive_c").join(rel);
-        let bytes = dir_size(s);
-        total_bytes += bytes;
-        items.push(PlanItem { rel: rel.display().to_string(), bytes, src: s.clone(), dst });
-    }
+    let (items, total_bytes) = plan_items(prefix, &acq);
 
     em.note(&format!(
         "{} app(s): {} — {} item(s), {:.1} GiB from {}",
@@ -123,14 +114,7 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
     let _lock = crate::state::lock(prefix, "install")?;
     crate::hdpim::refuse_if_busy(prefix)?;
 
-    let mut copied = 0u64;
-    let mut last_pct = u8::MAX;
-    for it in &items {
-        em.progress("copy", pct(copied, total_bytes), &it.rel);
-        copy_tree(&it.src, &it.dst, &it.rel, &mut copied, total_bytes, &mut last_pct, em)
-            .with_context(|| format!("copying {}", it.rel))?;
-    }
-    em.progress("copy", 100, "staged");
+    stage(em, prefix, &acq)?;
 
     // Hand off to Neutron to make the prefix runnable (single source of truth).
     em.progress("provision", 100, "neutron prefix provision");
@@ -153,6 +137,41 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
         source: acq.source_desc, apps: acq.app_ids, items, total_bytes,
         provisioned: true,
     })
+}
+
+/// The staging plan: each source path relative to the acquisition base.
+fn plan_items(prefix: &Path, acq: &Acquisition) -> (Vec<PlanItem>, u64) {
+    let mut items = Vec::new();
+    let mut total_bytes = 0u64;
+    for s in &acq.item_srcs {
+        let rel = s.strip_prefix(&acq.base).unwrap_or(s);
+        let dst = crate::stage::dest(prefix, rel);
+        let bytes = dir_size(s);
+        total_bytes += bytes;
+        items.push(PlanItem { rel: rel.display().to_string(), bytes, src: s.clone(), dst });
+    }
+    (items, total_bytes)
+}
+
+/// Copy everything acquired into drive_c, preserving the Windows layout.
+pub fn stage(em: &Emitter, prefix: &Path, acq: &Acquisition) -> Result<()> {
+    let (items, total_bytes) = plan_items(prefix, acq);
+    let mut copied = 0u64;
+    let mut last_pct = u8::MAX;
+    for it in &items {
+        em.progress("copy", pct(copied, total_bytes), &it.rel);
+        let mut tick = |len: u64| {
+            copied += len;
+            let p = pct(copied, total_bytes);
+            if p != last_pct {
+                last_pct = p;
+                em.progress("copy", p, &it.rel);
+            }
+        };
+        crate::stage::copy(&it.src, &it.dst, &mut tick).with_context(|| format!("copying {}", it.rel))?;
+    }
+    em.progress("copy", 100, "staged");
+    Ok(())
 }
 
 fn finish(em: &Emitter, r: InstallResult) -> Result<()> {
@@ -249,45 +268,4 @@ fn dir_size(root: &Path) -> u64 {
         .filter_map(|e| e.metadata().ok())
         .map(|m| m.len())
         .sum()
-}
-
-/// Recursively copy `src` -> `dst`, skipping files that already exist with the
-/// same size (idempotent), streaming byte-based progress under `label`. Handles
-/// `src` being a single file as well as a directory tree.
-fn copy_tree(
-    src: &Path,
-    dst: &Path,
-    label: &str,
-    copied: &mut u64,
-    total: u64,
-    last_pct: &mut u8,
-    em: &Emitter,
-) -> Result<()> {
-    for entry in WalkDir::new(src) {
-        let entry = entry?;
-        let rel = entry.path().strip_prefix(src).unwrap_or(entry.path());
-        let target = if rel.as_os_str().is_empty() { dst.to_path_buf() } else { dst.join(rel) };
-        let ft = entry.file_type();
-        if ft.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else if ft.is_file() {
-            let len = entry.metadata()?.len();
-            let already = fs::metadata(&target).map(|m| m.len() == len).unwrap_or(false);
-            if !already {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                fs::copy(entry.path(), &target)
-                    .with_context(|| format!("copy {}", entry.path().display()))?;
-            }
-            *copied += len;
-            let p = pct(*copied, total);
-            if p != *last_pct {
-                *last_pct = p;
-                em.progress("copy", p, label);
-            }
-        }
-        // symlinks and other node types are ignored (Adobe Windows trees have none)
-    }
-    Ok(())
 }

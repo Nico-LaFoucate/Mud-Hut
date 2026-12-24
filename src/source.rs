@@ -131,7 +131,7 @@ pub fn folder_name(dir: &Path) -> String {
 
 /// Case-insensitive single-level child lookup (Windows trees copied onto a
 /// case-sensitive Linux FS may vary in case).
-fn find_child(dir: &Path, name: &str) -> Option<PathBuf> {
+pub fn find_child(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
     if exact.exists() {
         return Some(exact);
