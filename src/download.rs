@@ -160,7 +160,7 @@ pub fn install(
     let _ = crate::state::write_state(prefix, &st);
 
     // Shared HDPIM tail (same engine `offline` uses).
-    hdpim_install_and_provision_opts(em, &cat, &plan, &driver_xml, &products, prefix, "download", dry_run, opts.remove_previous)?;
+    hdpim_install_and_provision_opts(em, &cat, &plan, &driver_xml, &products, prefix, "download", dry_run, opts.remove_previous.as_deref())?;
 
     // The downloaded packages are tens of GB and are never read again once installed.
     // Only OUR cache is removed — never a caller-supplied --source.
@@ -290,7 +290,7 @@ pub(crate) fn hdpim_install_and_provision(
     method: &str,
     dry_run: bool,
 ) -> Result<()> {
-    hdpim_install_and_provision_opts(em, cat, plan, driver_xml, products, prefix, method, dry_run, false)
+    hdpim_install_and_provision_opts(em, cat, plan, driver_xml, products, prefix, method, dry_run, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,7 +303,7 @@ pub(crate) fn hdpim_install_and_provision_opts(
     prefix: &Path,
     method: &str,
     dry_run: bool,
-    remove_previous: bool,
+    remove_previous: Option<&str>,
 ) -> Result<()> {
     let cfg = crate::hdpim::discover(&repo_tools_dir()?, accc_packages_dir(em)?, Some(prefix))?;
     let expect = crate::hdpim::Expect {
@@ -316,7 +316,7 @@ pub(crate) fn hdpim_install_and_provision_opts(
     if dry_run {
         return Ok(());
     }
-    let removed = if remove_previous { remove_previous_majors(em, &cfg, prefix, cat, plan)? } else { vec![] };
+    let removed = remove_previous.map(|want| remove_previous_major(em, &cfg, prefix, cat, plan, want)).unwrap_or_default();
     // Seed the app's shipped UI fonts (Adobe Clean) into windows/Fonts BEFORE the
     // provision below registers them. HDPIM leaves these only under the app's
     // Resources/ui-fonts; without this the provisioned Segoe UI->Adobe Clean font
@@ -343,50 +343,74 @@ pub(crate) fn hdpim_install_and_provision_opts(
     Ok(())
 }
 
-/// After a new major is installed: remove the older majors of the same app through HDPIM's own
+/// The older version `--remove-previous` is about: exactly the one `want` names (its year "2026",
+/// major "26", build "26.5.2.5" or codex "26.5.2"), or with "" the newest one older than the new
+/// major, which is the one Collider's question names. More than one only when `want` is ambiguous.
+fn previous_versions<'a>(apps: &'a [crate::inventory::InstalledApp], id: &str, new_major: u64, want: &str) -> Vec<&'a crate::inventory::InstalledApp> {
+    let older = apps
+        .iter()
+        .filter(|a| a.id == id)
+        .filter_map(|a| a.version.as_deref().filter(|v| crate::version::major(v) < new_major).map(|v| (a, v)));
+    let want = want.trim();
+    if want.is_empty() {
+        return older.max_by(|x, y| crate::version::cmp(x.1, y.1)).map(|(a, _)| a).into_iter().collect();
+    }
+    older
+        .filter(|(a, v)| {
+            a.year.is_some_and(|y| y.to_string() == want)
+                || crate::version::eq(v, want)
+                || a.codex.as_deref().is_some_and(|c| crate::version::eq(c, want))
+                || want.parse::<u64>().is_ok_and(|m| m == crate::version::major(v))
+        })
+        .map(|(a, _)| a)
+        .collect()
+}
+
+/// After a new major is installed: remove the previous version of the same app through HDPIM's own
 /// uninstall (`hdpimUnInstallProduct`, `DeleteUserPreferences=false`), the way Creative Cloud's
-/// "Remove previous version" does. Only versions Adobe's record lists can be removed this way; a
-/// copied older version without a record is left in place and named in the result.
-fn remove_previous_majors(
+/// "Remove previous version" does. Only the one version `want` is about (`previous_versions`): this
+/// used to remove every older one, so a 2025 kept for old projects went with the 2026 the user was
+/// asked about. Only versions Adobe's record lists can be removed this way; a copied older version
+/// without a record is left in place and named in the result.
+fn remove_previous_major(
     em: &Emitter,
     cfg: &crate::hdpim::Config,
     prefix: &Path,
     cat: &crate::catalog::App,
     plan: &DownloadPlan,
-) -> Result<Vec<serde_json::Value>> {
-    let mut out = Vec::new();
+    want: &str,
+) -> Vec<serde_json::Value> {
     let name = cat.name.trim_end_matches(" (experimental)");
     let new_major = crate::version::major(&plan.product_version);
-    let db = crate::hdpimdb::Db::read(prefix)?.unwrap_or(crate::hdpimdb::Db { products: vec![] });
-    let olds: Vec<crate::hdpimdb::Product> = db
-        .products
-        .iter()
-        .filter(|p| p.sap == plan.sap && p.base().map(|b| !crate::version::eq(b, &plan.base_version)).unwrap_or(false))
-        .filter(|p| p.build().map(|b| crate::version::major(b) < new_major).unwrap_or(false))
-        .cloned()
-        .collect();
-    for old in olds {
-        let codex = old.codex.clone();
-        em.progress("remove-previous", 50, &format!("removing {name} {codex} (your settings stay)"));
-        match uninstall_product(em, cfg, prefix, cat, &plan.name, &old) {
-            Ok(_) => out.push(serde_json::json!({"version": old.build(), "removed": true})),
-            Err(e) => {
-                em.note(&format!("could not remove {name} {codex}: {e:#}"));
-                out.push(serde_json::json!({"version": old.build(), "removed": false, "message": format!("{e:#}")}));
-            }
-        }
-    }
-    // Older majors without Adobe's record (copied from Windows) cannot be removed by Adobe's
+    let kept = |version: Option<&str>, message: String| {
+        em.note(&format!("could not remove the previous {name}: {message}"));
+        vec![serde_json::json!({"version": version, "removed": false, "message": message})]
+    };
+    let inv = match crate::inventory::inventory(&prefix.display().to_string()) {
+        Ok(i) => i,
+        Err(e) => return kept(None, format!("the installed versions could not be read ({e:#}). Nothing was removed.")),
+    };
+    let old = match previous_versions(&inv.apps, cat.id, new_major, want)[..] {
+        [one] => one,
+        [] if want.trim().is_empty() => return vec![],
+        [] => return kept(Some(want), format!("{name} {want} is not installed here as an older version. Nothing was removed.")),
+        _ => return kept(Some(want), format!("more than one installed version matches {want}. Nothing was removed.")),
+    };
+    // A copy without Adobe's record (copied from Windows) cannot be removed by Adobe's
     // uninstaller; Mud Hut does not delete folders it cannot account for.
-    if let Ok(inv) = crate::inventory::inventory(&prefix.display().to_string()) {
-        for a in inv.apps.iter().filter(|a| a.id == cat.id && a.managed_by == crate::inventory::Managed::AdoptNeeded) {
-            if a.version.as_deref().map(|v| crate::version::major(v) < new_major).unwrap_or(false) {
-                out.push(serde_json::json!({"version": a.version, "removed": false, "dir": a.dir,
-                    "message": "This older version was copied without Adobe's records, so Adobe's uninstaller cannot remove it. It was left in place."}));
-            }
+    let Some(product) = old.record(inv.db.as_ref()) else {
+        return vec![serde_json::json!({"version": old.version, "removed": false, "dir": old.dir,
+            "message": "This older version was copied without Adobe's records, so Adobe's uninstaller cannot remove it. It was left in place."})];
+    };
+    let codex = &product.codex;
+    em.progress("remove-previous", 50, &format!("removing {name} {codex} (your settings stay)"));
+    match uninstall_product(em, cfg, prefix, cat, &plan.name, product) {
+        Ok(()) => vec![serde_json::json!({"version": old.version, "removed": true})],
+        Err(e) => {
+            em.note(&format!("could not remove {name} {codex}: {e:#}"));
+            vec![serde_json::json!({"version": old.version, "removed": false, "message": format!("{e:#}")})]
         }
     }
-    Ok(out)
 }
 
 /// Remove one installed product (a row of Adobe's record, hdpim.db) with Adobe's own uninstaller:
@@ -1398,6 +1422,49 @@ mod install_checks {
         let e = check_space(&dir, Some(&cache), &plan("26.3.0.93", u64::MAX / 8)).unwrap_err();
         assert!(format!("{e:#}").contains("Not enough free disk space"), "{e:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod remove_previous_tests {
+    use super::previous_versions;
+    use crate::inventory::{InstalledApp, Managed};
+
+    fn app(id: &str, year: u16, version: &str, managed_by: Managed) -> InstalledApp {
+        InstalledApp {
+            id: id.into(), name: id.into(), sap: "PPRO".into(), dir: format!("Adobe {id} {year}"),
+            install_dir: "/x".into(), exe: None, year: Some(year), version: Some(version.into()), exact: true,
+            codex: Some(crate::version::label(version)), base: None, build_guid: None, managed_by, consistent: true,
+            sources: Default::default(), packages: Default::default(), modules: vec![], language: None, notes: vec![],
+        }
+    }
+
+    fn picked(apps: &[InstalledApp], want: &str) -> Vec<String> {
+        previous_versions(apps, "premiere", 27, want).iter().filter_map(|a| a.version.clone()).collect()
+    }
+
+    #[test]
+    fn only_the_version_the_user_was_asked_about_is_removed() {
+        let apps = vec![
+            app("premiere", 2025, "25.6.4.1", Managed::Hdpim), app("premiere", 2026, "26.5.2.5", Managed::Hdpim),
+            app("premiere", 2027, "27.0.0.40", Managed::Hdpim), app("aftereffects", 2026, "26.5.0.1", Managed::Hdpim),
+        ];
+        // `--remove-previous` alone: the version just before the new one, the one Collider names.
+        assert_eq!(picked(&apps, ""), ["26.5.2.5"]);
+        for (want, build) in [("26.5.2.5", "26.5.2.5"), ("2026", "26.5.2.5"), ("26", "26.5.2.5"), ("26.5.2", "26.5.2.5"),
+                              ("2025", "25.6.4.1"), ("25.6.4.1", "25.6.4.1")] {
+            assert_eq!(picked(&apps, want), [build], "{want}");
+        }
+        // Not installed, or not older than the new version: nothing.
+        for want in ["2024", "26.5.2.4", "2027", "27.0.0.40"] {
+            assert!(picked(&apps, want).is_empty(), "{want}");
+        }
+    }
+
+    #[test]
+    fn a_copied_previous_version_does_not_send_the_removal_to_an_older_one() {
+        let apps = vec![app("premiere", 2025, "25.6.4.1", Managed::Hdpim), app("premiere", 2026, "26.5.2.5", Managed::AdoptNeeded)];
+        assert_eq!(picked(&apps, ""), ["26.5.2.5"], "the copy is what the user was asked about; 2025 stays");
     }
 }
 

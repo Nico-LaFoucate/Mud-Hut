@@ -289,10 +289,12 @@ struct InstallArgs {
     #[arg(long)]
     allow_unverified: bool,
 
-    /// With --version: after the new version is installed, remove the older versions of the app
-    /// with Adobe's own uninstaller. Your settings, presets and plug-ins stay.
-    #[arg(long)]
-    remove_previous: bool,
+    /// With --version: after the new version is installed, remove the previous version of the app
+    /// with Adobe's own uninstaller: the newest one older than the new version, or exactly the one
+    /// named (`--remove-previous=2026`; its year, major or build). Any other version stays, and so
+    /// do your settings, presets and plug-ins.
+    #[arg(long, value_name = "VERSION", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    remove_previous: Option<String>,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -376,7 +378,7 @@ fn main() -> ExitCode {
                     major: a.version,
                     speech_packs: a.speech_packs,
                     allow_unverified: a.allow_unverified,
-                    remove_previous: a.remove_previous,
+                    remove_previous: a.remove_previous.clone(),
                     language: a.lang.clone(),
                     ..Default::default()
                 };
@@ -469,6 +471,23 @@ mod tests {
             Cmd::Download { allow_unverified, .. } => allow_unverified,
             _ => panic!("not the download command"),
         }
+    }
+
+    fn remove_previous(args: &[&str]) -> (Option<String>, Option<String>) {
+        match Cli::try_parse_from(args).expect("parses").cmd {
+            Cmd::Install(a) => (a.app, a.remove_previous),
+            _ => panic!("not the install command"),
+        }
+    }
+
+    #[test]
+    fn remove_previous_takes_a_version_and_never_the_app_name() {
+        let base = ["mudhut", "install", "--prefix", "/x", "--version", "27"];
+        let with = |more: &[&str]| remove_previous(&[base.as_slice(), more].concat());
+        assert_eq!(with(&["premiere"]), (Some("premiere".into()), None));
+        assert_eq!(with(&["premiere", "--remove-previous"]), (Some("premiere".into()), Some("".into())));
+        assert_eq!(with(&["--remove-previous", "premiere"]), (Some("premiere".into()), Some("".into())));
+        assert_eq!(with(&["premiere", "--remove-previous=26.5.2.5"]), (Some("premiere".into()), Some("26.5.2.5".into())));
     }
 
     fn absolute(args: &[&str]) -> Cmd {

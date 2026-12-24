@@ -198,9 +198,9 @@ pub struct PlanOpts {
     /// With `major`: a build Neutron has not verified may be chosen (the user confirmed it).
     /// Under the hold policy the newest VERIFIED build of that major is picked when there is one.
     pub allow_unverified: bool,
-    /// After installing a new major, remove the older majors of the same app (HDPIM's own
-    /// uninstall, user preferences kept).
-    pub remove_previous: bool,
+    /// After installing a new major, remove one older version of the same app (HDPIM's own
+    /// uninstall, user preferences kept): the one named, or with "" the newest older one.
+    pub remove_previous: Option<String>,
     /// The language asked for (`install --lang`); None = the desktop's language (`crate::lang::choose`).
     /// An update sets it to the language Adobe's record says the app was installed in.
     pub language: Option<String>,
