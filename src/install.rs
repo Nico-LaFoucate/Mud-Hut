@@ -67,6 +67,9 @@ struct InstallResult {
     items: Vec<PlanItem>,
     total_bytes: u64,
     provisioned: bool,
+    /// Why the prefix is not ready, when `provisioned` is false after a copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 /// Stage an [`Acquisition`] into `prefix` and provision it (the `windows`
@@ -112,7 +115,7 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
         return finish(em, InstallResult {
             ok: true, dry_run: true, prefix: prefix.display().to_string(),
             source: acq.source_desc, apps: acq.app_ids, items, total_bytes,
-            provisioned: false,
+            provisioned: false, message: None,
         });
     }
 
@@ -127,7 +130,7 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
 
     // Hand off to Neutron to make the prefix runnable (single source of truth).
     em.progress("provision", 100, "neutron prefix provision");
-    provision(prefix).context("neutron prefix provision failed")?;
+    let message = provision(prefix)?.map(|why| installed_but(&acq.apps.iter().map(|a| a.app.name).collect::<Vec<_>>(), &why));
 
     // Application-menu launchers, icons and file associations are written BY PROVISION
     // (`register_app_desktop_entries` in bin/neutron): one `neutron-<app>-<prefix slug>.desktop`
@@ -141,10 +144,13 @@ fn run_inner(em: &Emitter, prefix: &Path, acq: Acquisition, dry_run: bool) -> Re
     // again. Two writers of one file, one of them wrong. Mud Hut installs; the engine owns the
     // desktop identity.
 
+    if message.is_some() {
+        crate::failure::exit_after_result(crate::failure::EX_FAIL);
+    }
     finish(em, InstallResult {
         ok: true, dry_run: false, prefix: prefix.display().to_string(),
         source: acq.source_desc, apps: acq.app_ids, items, total_bytes,
-        provisioned: true,
+        provisioned: message.is_none(), message,
     })
 }
 
@@ -238,15 +244,25 @@ fn finish(em: &Emitter, r: InstallResult) -> Result<()> {
         outln!("Installed {} into {} ({}).",
             r.apps.join(", "), r.prefix,
             if r.provisioned { "provisioned" } else { "NOT provisioned" });
+        if let Some(m) = &r.message {
+            outln!("{m}");
+        }
     }
     Ok(())
 }
 
-/// Run `neutron prefix provision <prefix>`, its output shown on OUR STDERR. Our stdout is the
-/// `--json` NDJSON stream Collider reads; a child's text there (Wine's, in the user's language
-/// and code page) can break the reader (GitHub Neutron#11).
-pub fn provision(prefix: &Path) -> Result<()> {
-    let mut cmd = Command::new("neutron");
+/// Run `neutron prefix provision <prefix>`: its log goes to OUR STDERR, its answer into a file. Our
+/// stdout is the `--json` NDJSON stream Collider reads; a child's text there (Wine's, in the user's
+/// language and code page) can break the reader (GitHub Neutron#11).
+///
+/// `Ok(None)`: the prefix is ready. `Ok(Some(why))`: it is not, in the CLI's own words. That is not
+/// a failed install: the app is in the prefix, and only this step has to be repeated.
+pub fn provision(prefix: &Path) -> Result<Option<String>> {
+    provision_with(Path::new("neutron"), prefix)
+}
+
+pub(crate) fn provision_with(neutron: &Path, prefix: &Path) -> Result<Option<String>> {
+    let mut cmd = Command::new(neutron);
     // An existing prefix keeps its runtime: installing an app must not move the prefix to another
     // runtime (that is `neutron update`'s job; `update` and `rollback` already pass it, see
     // `provision_quiet`). Without this the CLI provisions with its own default, which re-stamps
@@ -259,17 +275,41 @@ pub fn provision(prefix: &Path) -> Result<()> {
             }
         }
     }
-    let status = cmd
-        .arg("prefix")
-        .arg("provision")
-        .arg(prefix)
-        .stdout(Stdio::from(std::io::stderr()))
-        .status()
-        .context("could not run `neutron` (is the Neutron runtime installed?)")?;
-    if !status.success() {
-        bail!("`neutron prefix provision` exited with {status}");
-    }
-    Ok(())
+    // A file, not a pipe: a Wine process that outlives the CLI would hold a pipe open.
+    let dir = crate::state::logs_dir(prefix);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let answer = dir.join(format!("provision-answer-{}.json", std::process::id()));
+    let out = fs::File::create(&answer).with_context(|| format!("creating {}", answer.display()))?;
+    let status = cmd.args(["--json", "prefix", "provision"]).arg(prefix).stdout(Stdio::from(out)).status();
+    let text = fs::read(&answer).unwrap_or_default();
+    let _ = fs::remove_file(&answer);
+    let why = match status {
+        Ok(st) if st.success() => return Ok(None),
+        Ok(st) => reason_in(&String::from_utf8_lossy(&text))
+            .unwrap_or_else(|| format!("the prefix is not ready: `neutron prefix provision` exited with {st}")),
+        Err(e) => format!("the prefix is not ready: could not run `neutron` ({e})"),
+    };
+    // The CLI leaves this mark when a step failed, but not when it refused to start. With it, the
+    // next `neutron update` and the next try of this install provision the prefix again.
+    let _ = fs::write(prefix.join(PROVISION_INCOMPLETE), b"");
+    Ok(Some(why))
+}
+
+/// The CLI's mark for a prefix whose provision did not finish (bin/neutron PROVISION_INCOMPLETE).
+/// It takes the mark away itself once one did.
+pub const PROVISION_INCOMPLETE: &str = ".neutron-provision-incomplete";
+
+/// The `reason` of the CLI's answer, the last JSON object in its output.
+fn reason_in(out: &str) -> Option<String> {
+    let v: serde_json::Value = out.lines().rev().find_map(|l| serde_json::from_str(l.trim()).ok())
+        .or_else(|| serde_json::from_str(out).ok())?;
+    v["reason"].as_str().filter(|r| !r.is_empty()).map(str::to_string)
+}
+
+/// What an install says when the app went in and the provision after it did not finish.
+pub(crate) fn installed_but(names: &[&str], why: &str) -> String {
+    let names: Vec<String> = names.iter().map(|n| n.trim_end_matches(" (experimental)").to_string()).collect();
+    format!("{} {} installed, but {why}", crate::busy::name_list(&names), if names.len() == 1 { "is" } else { "are" })
 }
 
 /// `neutron prefix provision <prefix>` with its output in `<prefix>/.mudhut/logs/` instead of

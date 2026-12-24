@@ -100,11 +100,22 @@ pub fn install(
     // Adobe's installer (HDPIM 130, "already installed").
     if already_installed(prefix, &plan) {
         em.note(&format!("{} {} is already installed in {}", cat.name, plan.product_version, prefix.display()));
+        let mut result = serde_json::json!({
+            "ok": true, "already_installed": true, "method": "download", "app": cat.id,
+            "product_version": plan.product_version, "prefix": prefix.display().to_string(),
+        });
+        // The app went in and the provision after it did not finish: that part is done now.
+        if !dry_run && prefix.join(crate::install::PROVISION_INCOMPLETE).exists() {
+            let why = finish_provision(em, Path::new("neutron"), prefix)?;
+            report_provision(em, &mut result, cat.name, why);
+            if source.is_none() && !keep_download && products.exists() {
+                let mut in_use = crate::cacheuse::InUse::default();
+                in_use.hold(em, &products)?;
+                in_use.remove(em, &[]);
+            }
+        }
         if em.is_json() {
-            em.result(&serde_json::json!({
-                "ok": true, "already_installed": true, "method": "download", "app": cat.id,
-                "product_version": plan.product_version, "prefix": prefix.display().to_string(),
-            }));
+            em.result(&result);
         }
         return Ok(());
     }
@@ -406,22 +417,46 @@ pub(crate) fn hdpim_install_and_provision_opts(
     em.progress("provision", 100, "neutron prefix provision");
     // Launchers, icons and MIME defaults are provision's (see install.rs for why Mud Hut no
     // longer writes its own `mudhut-<app>.desktop` after this call).
-    crate::install::provision(prefix)?;
+    let why = crate::install::provision(prefix)?;
     // The note BEFORE the terminal result: the result must be the last line of the stream.
     em.note(&format!("installed: {}", exe.display()));
+    let mut result = serde_json::json!({
+        "ok": true,
+        "method": method,
+        "app": cat.id,
+        "version": plan.product_version,
+        "prefix": prefix.display().to_string(),
+        "exe": exe.display().to_string(),
+        "removed_previous": removed,
+    });
+    report_provision(em, &mut result, cat.name, why);
     if em.is_json() {
-        em.result(&serde_json::json!({
-            "ok": true,
-            "method": method,
-            "app": cat.id,
-            "version": plan.product_version,
-            "prefix": prefix.display().to_string(),
-            "exe": exe.display().to_string(),
-            "provisioned": true,
-            "removed_previous": removed,
-        }));
+        em.result(&result);
     }
     Ok(())
+}
+
+/// Provision a prefix whose last provision did not finish, with the app already in it: the prefix's
+/// locks, nothing open in it, then the same step an install ends with.
+fn finish_provision(em: &Emitter, neutron: &Path, prefix: &Path) -> Result<Option<String>> {
+    let mut lock = crate::state::lock(prefix, "install")?;
+    crate::hdpim::refuse_if_busy(prefix)?;
+    crate::update::finish_cut_off(em, prefix, &mut lock)?;
+    em.progress("provision", 100, "neutron prefix provision");
+    crate::install::provision_with(neutron, prefix)
+}
+
+/// Put the outcome of the provision after an install into its result. A prefix that is not ready does
+/// not undo the install: the app is recorded and its packages are no longer needed, so the result
+/// stays `ok:true`, with the CLI's reason as `message` and exit code 1. Collider shows both.
+fn report_provision(em: &Emitter, result: &mut serde_json::Value, app: &str, why: Option<String>) {
+    result["provisioned"] = why.is_none().into();
+    if let Some(why) = why {
+        let message = crate::install::installed_but(&[app], &why);
+        em.note(&message);
+        result["message"] = message.into();
+        crate::failure::exit_after_result(crate::failure::EX_FAIL);
+    }
 }
 
 /// The older version `--remove-previous` is about: exactly the one `want` names (its year "2026",
@@ -1511,6 +1546,54 @@ mod install_checks {
         assert!(already_installed(&dir, &plan("26.3.0.93", 1)));
         assert!(!already_installed(&dir, &plan("26.3.1.1", 1)), "another build is a real install");
         assert!(!already_installed(&dir.join("nothing-here"), &plan("26.3.0.93", 1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2026-12-23: a provision that failed after Adobe's installer made the install an error without a
+    // reason, and the next try said "installed" without provisioning.
+    #[test]
+    fn a_failed_provision_is_told_in_the_clis_words_and_repeated_by_the_next_try() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mudhut-provision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefix = dir.join("pfx");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let cli = dir.join("neutron");
+        let answers = |body: &str| {
+            std::fs::write(&cli, format!("#!/bin/sh\necho \"$*\" >> '{}/calls'\n{body}\n", dir.display())).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let em = Emitter::new(true);
+        let mark = prefix.join(crate::install::PROVISION_INCOMPLETE);
+
+        answers(r#"echo 'wine: noise'; echo '{"ok": false, "reason": "the prefix is not ready: init: too slow."}'; exit 1"#);
+        let why = crate::install::provision_with(&cli, &prefix).unwrap();
+        assert_eq!(why.as_deref(), Some("the prefix is not ready: init: too slow."));
+        assert!(mark.exists(), "the next try and `neutron update` go by this mark");
+        let mut r = serde_json::json!({"ok": true});
+        report_provision(&em, &mut r, "Photoshop", why);
+        assert_eq!((r["ok"].as_bool(), r["provisioned"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(r["message"], "Photoshop is installed, but the prefix is not ready: init: too slow.");
+        assert_eq!(crate::failure::ok_exit(), 1);
+        crate::failure::exit_after_result(0);
+
+        answers("exit 7");
+        assert!(crate::install::provision_with(&cli, &prefix).unwrap().unwrap().contains("7"), "no answer: the exit code");
+        assert!(crate::install::provision_with(&dir.join("none"), &prefix).unwrap().is_some(), "no CLI");
+
+        // The next try: provisioned under the prefix's locks, and nothing left to say.
+        answers(&format!("rm -f '{}'; echo '{{\"ok\": true}}'", mark.display()));
+        let why = finish_provision(&em, &cli, &prefix).unwrap();
+        assert_eq!(why, None);
+        assert!(!mark.exists());
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.lines().last().unwrap(), format!("--json prefix provision {}", prefix.display()));
+        let mut r = serde_json::json!({"ok": true});
+        report_provision(&em, &mut r, "Photoshop", why);
+        assert_eq!((r["provisioned"].as_bool(), r.get("message")), (Some(true), None));
+        // While another job holds the prefix it is refused.
+        let _held = crate::state::lock(&prefix, "update").unwrap();
+        assert!(finish_provision(&em, &cli, &prefix).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

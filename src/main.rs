@@ -421,7 +421,7 @@ fn main() -> ExitCode {
     };
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::from(failure::ok_exit()),
         Err(e) => {
             // `{:#}` renders the whole anyhow chain ("context: cause: cause"),
             // not just the outermost context. Without it the actual reason — the

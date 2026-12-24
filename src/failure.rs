@@ -58,6 +58,19 @@ impl Failure {
     }
 }
 
+static AFTER_RESULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The command ends with its `result`, not an `error` event, and this exit code: an install whose
+/// app went in while a later step did not finish (`ok:true` with a `message`).
+pub fn exit_after_result(code: u8) {
+    AFTER_RESULT.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The exit code for a command that returned Ok (0 unless `exit_after_result` was called).
+pub fn ok_exit() -> u8 {
+    AFTER_RESULT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `Err(anyhow)` carrying a [`Failure`].
 pub fn fail(code: &'static str, exit: u8, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Failure::new(code, exit, message))

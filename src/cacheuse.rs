@@ -89,10 +89,8 @@ fn hold_in(cache: &Path, source: &Path) -> Option<Flock> {
 pub struct InUse(BTreeMap<PathBuf, Flock>);
 
 impl InUse {
-    /// Start downloading a component into `products` (`<cache folder>/products`): marks the folder
-    /// in use until this job ends, and waits while another job downloads into it. Keep the returned
-    /// lock until the component is complete.
-    pub fn begin(&mut self, em: &Emitter, products: &Path) -> Result<Flock> {
+    /// Mark the cache folder of `products` in use until this job ends, without downloading into it.
+    pub fn hold(&mut self, em: &Emitter, products: &Path) -> Result<()> {
         let folder = products.parent().context("a products dir is inside its cache folder")?;
         if !self.0.contains_key(folder) {
             let f = Flock::open(folder, "use")?;
@@ -102,6 +100,15 @@ impl InUse {
             }
             self.0.insert(folder.to_path_buf(), f);
         }
+        Ok(())
+    }
+
+    /// Start downloading a component into `products` (`<cache folder>/products`): marks the folder
+    /// in use until this job ends, and waits while another job downloads into it. Keep the returned
+    /// lock until the component is complete.
+    pub fn begin(&mut self, em: &Emitter, products: &Path) -> Result<Flock> {
+        self.hold(em, products)?;
+        let folder = products.parent().context("a products dir is inside its cache folder")?;
         let w = Flock::open(folder, "write")?;
         let mut said = false;
         // An error is a disk without file locks (noted above): download without one.
