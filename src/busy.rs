@@ -14,8 +14,9 @@
 //!   must never close a window the user has open).
 //! - `installers`: Adobe's installers and Creative Cloud desktop, and another Mud Hut decrypt.
 //! - `helpers`: Adobe's background processes (IPCBroker, CCXProcess, CoreSync, node, the crash
-//!   reporter...). They outlive the apps; with no app open they are closed the way
-//!   `neutron prefix provision` closes them.
+//!   reporter...) and the background services of other programs (`is_background_service`). They
+//!   outlive the apps; with no app open they are closed the way `neutron prefix provision` closes
+//!   them.
 //! - `other`: a Windows program that is none of the above (a plug-in installer, a tool).
 //! - wine's own system processes, which end on their own.
 
@@ -39,6 +40,16 @@ const INSTALLERS: &[&str] = &[
 /// Folders under `Program Files\Adobe` that hold shared machinery, not an app.
 const SHARED_DIRS: &[&str] = &["common", "adobe creative cloud", "adobe creative cloud experience"];
 
+/// A background service another program installed, by its Windows path (lower case, `/`): it starts
+/// with the wine session, never exits and has no window, so nobody can be asked to close it.
+/// Microsoft Edge Update comes with WebView2; Wondershare's push service with Filmora. By folder or
+/// exact name only: a program with a window (Edge itself, Filmora) stays in `other`.
+fn is_background_service(win_exe: &str, name: &str) -> bool {
+    win_exe.contains("/microsoft/edgeupdate/")
+        || win_exe.contains("/wondershare nativepush/")
+        || ["microsoftedgeupdate.exe", "wstoastnotification.exe", "wsnativepushservice.exe"].contains(&name)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Proc {
     pub pid: i32,
@@ -59,7 +70,7 @@ pub struct Busy {
     pub apps: Vec<String>,
     /// Exe names of running installers / Creative Cloud desktop.
     pub installers: Vec<String>,
-    /// Exe names of Adobe background helpers.
+    /// Exe names of background helpers (Adobe's, and other programs' services).
     pub helpers: Vec<String>,
     /// Exe names of other Windows programs.
     pub other: Vec<String>,
@@ -81,7 +92,7 @@ impl Busy {
     }
 }
 
-fn same_prefix(value: &[u8], literal: &str, canon: Option<&Path>) -> bool {
+pub(crate) fn same_prefix(value: &[u8], literal: &str, canon: Option<&Path>) -> bool {
     let Ok(v) = std::str::from_utf8(value) else { return false };
     let v = v.trim_end_matches('/');
     if v == literal {
@@ -186,6 +197,10 @@ pub fn classify(procs: &[Proc]) -> Busy {
             push(&mut b.helpers, name);
             continue;
         }
+        if is_background_service(&p.win_exe.to_ascii_lowercase(), &lname) {
+            push(&mut b.helpers, name);
+            continue;
+        }
         push(&mut b.other, name);
     }
     b
@@ -244,6 +259,28 @@ mod tests {
         assert_eq!(acc.installers, vec!["Creative Cloud Helper.exe"]);
         let quiet = classify(&[p(r"C:\windows\system32\services.exe", "services.exe")]);
         assert!(!quiet.blocking() && quiet.any);
+    }
+
+    // Services other programs leave running (Edge Update behind WebView2, Filmora's notifier) have no
+    // window to close: they must not hold up a job, and quiesce closes them as it does Adobe's.
+    #[test]
+    fn a_background_service_without_a_window_does_not_block() {
+        let b = classify(&[
+            p(r"C:\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe", "MicrosoftEdgeUp"),
+            p(r"C:\Program Files (x86)\Microsoft\EdgeUpdate\1.3.241.13\MicrosoftEdgeUpdateCore.exe", "MicrosoftEdgeUp"),
+            p(r"C:\users\me\AppData\Local\Wondershare\Wondershare NativePush\WsToastNotification.exe", "WsToastNotifica"),
+        ]);
+        assert!(!b.blocking(), "{:?}", b.blocking_names());
+        assert_eq!(b.helpers, vec!["MicrosoftEdgeUpdate.exe", "MicrosoftEdgeUpdateCore.exe", "WsToastNotification.exe"]);
+        // Programs with a window, from the same makers too, still have to be closed by the user.
+        let open = classify(&[
+            p(r"C:\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe", "MicrosoftEdgeUp"),
+            p(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "msedge.exe"),
+            p(r"C:\Program Files\Wondershare\Wondershare Filmora\Wondershare Filmora.exe", "Wondershare Fil"),
+            p(r"C:\users\me\Downloads\plugin-installer.exe", "plugin-installer"),
+        ]);
+        assert_eq!(open.other, vec!["msedge.exe", "Wondershare Filmora.exe", "plugin-installer.exe"]);
+        assert!(open.blocking());
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub fn install(
         )
     })?;
 
+    // A kept download can be another job's too (README): it must not be deleted under this install.
+    let _held = crate::cacheuse::hold_source(&products);
+
     // Local manifest resolve (the package is the source of truth — no feed).
     let (manifest, build) = read_manifest(&products, cat.sap, app_id).with_context(|| {
         format!("{} is not staged in this package ({})", cat.name, products.display())
@@ -298,7 +301,7 @@ fn staged_language(
 /// Read a component's staged `Application.json`, returning the typed manifest
 /// plus a [`Build`] assembled from the manifest's own Platform/BuildGuid fields
 /// (the fields `download` gets from the product feed — here fully local).
-fn read_manifest(products: &Path, sap: &str, app_id: &str) -> Result<(Manifest, Build)> {
+pub(crate) fn read_manifest(products: &Path, sap: &str, app_id: &str) -> Result<(Manifest, Build)> {
     let p = products.join(sap).join("Application.json");
     let raw = fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
     let manifest: Manifest =

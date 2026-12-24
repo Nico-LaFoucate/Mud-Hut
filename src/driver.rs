@@ -72,7 +72,11 @@ pub fn write_driver_xml_roots(
             _ => format!("./{sap}"),
         }
     };
-    write(xml_dir, &render(plan, &esd, req))
+    // Named per process: two jobs (two prefixes) can share a cache folder, each with its own
+    // language, modules and roots. HDPIM reads the content only; the name is ours.
+    let path = xml_dir.join(format!("driver-{}.xml", std::process::id()));
+    fs::write(&path, render(plan, &esd, req)).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
 }
 
 fn write(xml_dir: &Path, xml: &str) -> Result<PathBuf> {
@@ -284,6 +288,7 @@ mod tests {
         roots.insert("COCM".to_string(), PathBuf::from("/var/cache/x/products"));
         let p = write_driver_xml_roots(&plan, &xml_dir, &roots, &Request { delete_user_preferences: Some(false) }).unwrap();
         let x = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("driver-{}.xml", std::process::id()), "two jobs can share a cache folder");
         assert!(x.contains("<EsdDirectory>./PHSP</EsdDirectory>"), "{x}");
         assert!(x.contains(r"<EsdDirectory>Z:\var\cache\x\products\COCM</EsdDirectory>"), "{x}");
         assert!(x.contains("<EsdDirectory>./CORE</EsdDirectory>"), "unlisted roots stay relative: {x}");

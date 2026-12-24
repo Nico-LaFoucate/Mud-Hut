@@ -53,8 +53,8 @@ mudhut rollback --prefix <dir> [--app <app>]        # put back the version an up
 mudhut snapshots --prefix <dir>                     # list the rollback copies kept in a prefix
 mudhut remove <app> --prefix <dir> [--version <year>]   # remove an app with Adobe's own uninstaller; your settings stay [--dry-run]
 
-# A new yearly version beside the old one (optionally removing the old one afterwards):
-mudhut install <app> --method download --prefix <dir> --version <major> [--remove-previous]
+# A new yearly version beside the old one (optionally removing the previous one afterwards, or the one you name):
+mudhut install <app> --method download --prefix <dir> --version <major> [--remove-previous[=<year>]]
 ```
 
 Premiere Pro and Media Encoder installs leave out the speech-to-text language packs (about
@@ -104,6 +104,9 @@ bundle carries in its `products/` dir (point `--source` at either the products d
 its parent). `mudhut download --dest` is not enough: it fetches only the app's own
 packages, without the `Application.json` manifests or the shared components.
 Everything is resolved from the package: no feed, no CDN, no sign-in.
+
+With `--method download`, `--source <dir>` installs the build in that folder and downloads only
+what is missing from it, into Mud Hut's cache. Your folder is never changed or deleted.
 
 > #### Installing from an ISO
 >

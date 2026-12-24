@@ -73,6 +73,16 @@ struct Job {
     extract_bytes: u64,
     roots: BTreeMap<String, PathBuf>,
     adopt_roots: BTreeMap<String, PathBuf>,
+    /// The cache folders in `roots` and `adopt_roots`, kept from other jobs' cleanup.
+    in_use: crate::cacheuse::InUse,
+}
+
+impl Job {
+    /// How much of `download_bytes` an earlier try left in the cache: it needs no more space.
+    fn bytes_on_disk(&self) -> u64 {
+        let plans = self.plan.iter().chain(self.adopt_plan.iter().map(|(p, _)| p)).chain(self.deps.iter().map(|(p, _)| p));
+        plans.filter_map(|p| Some(crate::download::bytes_on_disk(p, &crate::download::cache_products_dir(p).ok()?))).sum()
+    }
 }
 
 /// The outcome of one app, as the `app_result` event and the terminal result's `apps[]`.
@@ -149,7 +159,7 @@ pub(crate) fn quiesce(em: &Emitter, prefix: &Path) -> Result<()> {
         return Ok(());
     }
     if !b.helpers.is_empty() {
-        em.note(&format!("closing Adobe's background helpers ({})", b.helpers.join(", ")));
+        em.note(&format!("closing background helpers ({})", b.helpers.join(", ")));
         let _ = std::process::Command::new("neutron")
             .args(["--json", "teardown", "--prefix"])
             .arg(prefix)
@@ -388,6 +398,7 @@ fn plan_from(
         extract_bytes: 0,
         roots: BTreeMap::new(),
         adopt_roots: BTreeMap::new(),
+        in_use: Default::default(),
     }))
 }
 
@@ -429,6 +440,7 @@ fn resolve_job(ledger: &crate::ledger::Ledger, job: &mut Job) -> Result<()> {
 fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> Result<()> {
     let plan = job.plan.as_ref().expect("resolved");
     let dir = crate::download::cache_products_dir(plan)?;
+    let writing = job.in_use.begin(em, &dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let net = |e: anyhow::Error| -> anyhow::Error {
         if crate::failure::find(&e).is_some() {
@@ -440,9 +452,11 @@ fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> 
     };
     crate::download::write_application_json(&dir, &plan.sap, job.raw_manifest.as_deref().unwrap_or("{}"))?;
     crate::download::fetch_packages(em, ledger, plan, &dir).map_err(net)?;
+    drop(writing);
     job.roots.insert(plan.sap.clone(), dir.clone());
     for (dp, raw) in &job.deps {
         let ddir = crate::download::cache_products_dir(dp)?;
+        let _writing = job.in_use.begin(em, &ddir)?;
         std::fs::create_dir_all(&ddir)?;
         crate::download::write_application_json(&ddir, &dp.sap, raw)?;
         crate::download::fetch_packages(em, ledger, dp, &ddir).map_err(net)?;
@@ -450,6 +464,7 @@ fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> 
     }
     if let Some((ap, araw)) = &job.adopt_plan {
         let adir = crate::download::cache_products_dir(ap)?;
+        let _writing = job.in_use.begin(em, &adir)?;
         std::fs::create_dir_all(&adir)?;
         crate::download::write_application_json(&adir, &ap.sap, araw)?;
         crate::download::fetch_packages(em, ledger, ap, &adir).map_err(net)?;
@@ -619,12 +634,9 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     // A closing terminal must not end an update half-way.
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     if !o.sources.is_empty() {
-        let mut v: Vec<PathBuf> = std::env::var_os("MUDHUT_PACKAGE_SOURCES").map(|x| std::env::split_paths(&x).collect()).unwrap_or_default();
-        v.extend(o.sources.iter().cloned());
-        if let Ok(j) = std::env::join_paths(v) {
-            std::env::set_var("MUDHUT_PACKAGE_SOURCES", j);
-        }
+        crate::download::add_package_sources(&o.sources);
     }
+    let _held: Vec<_> = o.sources.iter().filter_map(|s| crate::cacheuse::hold_source(s)).collect();
 
     // One Mud Hut job per prefix; the prefix itself is taken only after the download (see
     // hdpim::wait_for_prefix), so the apps stay usable while it runs.
@@ -761,7 +773,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     // differ: checking only the prefix's missed a full home holding ~/.cache), before anything is
     // fetched.
     if !jobs.is_empty() {
-        let download: u64 = jobs.iter().map(|j| j.download_bytes).sum();
+        let download: u64 = jobs.iter().map(|j| j.download_bytes.saturating_sub(j.bytes_on_disk())).sum();
         let unpacked: u64 = jobs.iter().map(|j| j.extract_bytes).sum();
         crate::download::require_space(prefix, crate::download::cache_root().as_deref(), download, unpacked, "the update")?;
     }
@@ -916,13 +928,11 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         provisioned = json!(crate::install::provision_quiet(prefix, cfg.as_ref().map(|c| c.wine.as_path())).is_ok());
     }
     if !o.keep_download {
-        for j in &ready {
-            for r in j.roots.values().chain(j.adopt_roots.values()) {
-                if let Some(c) = r.parent() {
-                    let _ = std::fs::remove_dir_all(c);
-                }
-            }
+        let mut in_use = crate::cacheuse::InUse::default();
+        for j in ready {
+            in_use.absorb(j.in_use);
         }
+        in_use.remove(em, &o.sources);
     }
 
     // State: nothing in progress; the last outcome; history.
