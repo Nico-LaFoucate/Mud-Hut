@@ -530,6 +530,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     if !o.sources.is_empty() {
         crate::download::add_package_sources(&o.sources);
     }
+    let _held: Vec<_> = o.sources.iter().filter_map(|s| crate::cacheuse::hold_source(s)).collect();
 
     // One Mud Hut job per prefix; the prefix itself is taken only after the download (see
     // hdpim::wait_for_prefix), so the apps stay usable while it runs.
@@ -815,9 +816,11 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         provisioned = json!(crate::install::provision_quiet(prefix, cfg.as_ref().map(|c| c.wine.as_path())).is_ok());
     }
     if !o.keep_download {
+        let mut in_use = crate::cacheuse::InUse::default();
         for j in ready {
-            j.in_use.remove(em, None);
+            in_use.absorb(j.in_use);
         }
+        in_use.remove(em, &o.sources);
     }
 
     // State: nothing in progress; the last outcome; history.

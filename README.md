@@ -105,6 +105,9 @@ its parent). `mudhut download --dest` is not enough: it fetches only the app's o
 packages, without the `Application.json` manifests or the shared components.
 Everything is resolved from the package: no feed, no CDN, no sign-in.
 
+With `--method download`, `--source <dir>` installs the build in that folder and downloads only
+what is missing from it, into Mud Hut's cache. Your folder is never changed or deleted.
+
 > #### Installing from an ISO
 >
 > Point `--source` at the `.iso` file itself — that is all:

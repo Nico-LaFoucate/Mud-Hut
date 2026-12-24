@@ -101,6 +101,9 @@ pub fn install(
         )
     })?;
 
+    // A kept download can be another job's too (README): it must not be deleted under this install.
+    let _held = crate::cacheuse::hold_source(&products);
+
     // Local manifest resolve (the package is the source of truth — no feed).
     let (manifest, build) = read_manifest(&products, cat.sap, app_id).with_context(|| {
         format!("{} is not staged in this package ({})", cat.name, products.display())

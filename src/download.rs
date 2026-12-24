@@ -52,6 +52,10 @@ pub fn install(
     if let Some(s) = source.filter(|s| !s.is_dir()) {
         bail!("--source is not a directory: {}", s.display());
     }
+    // The folder holding the <SAP>/ dirs, or one above it: what `--method offline` takes.
+    let source = source.map(|s| crate::offline::products_dir(s).unwrap_or_else(|| s.to_path_buf()));
+    let source = source.as_deref();
+    let _held = source.and_then(crate::cacheuse::hold_source);
 
     // Resolve the product + its downloadable dependencies (lightweight: no payloads).
     let ledger = Ledger::load(em)?;
@@ -184,7 +188,7 @@ pub fn install(
     // Only OUR cache is removed, and only when no other job uses it: never a caller-supplied
     // --source, also when that is a kept download inside the cache.
     if !keep_download {
-        in_use.remove(em, source);
+        in_use.remove(em, source.map(Path::to_path_buf).as_slice());
     }
     Ok(())
 }
@@ -1700,9 +1704,9 @@ mod source_tests {
             (roots["PHSP"].clone(), in_use)
         };
         let ((_, a), (staged, b)) = (job(), job());
-        a.remove(&em, None);
+        a.remove(&em, &[]);
         assert!(missing_payloads(&plan, &staged).is_empty(), "the second job still needs them");
-        b.remove(&em, None);
+        b.remove(&em, &[]);
         assert!(!staged.exists());
         let _ = fs::remove_dir_all(&d);
     }
