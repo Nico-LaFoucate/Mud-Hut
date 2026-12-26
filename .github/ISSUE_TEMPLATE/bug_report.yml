@@ -7,6 +7,8 @@ body:
       value: |
         Thanks for reporting a bug. This form is for problems while installing an app with Mud Hut, from the command line or from Collider's Mud Hut tab.
         If an installed app misbehaves while running, report it on [Neutron's Issues](https://github.com/Nico-LaFoucate/Neutron/issues/new/choose) instead. Please report one bug per issue.
+
+        Neutron is tested with official, unmodified apps and plug-ins. I can't help with modified copies. If a problem doesn't happen here with the official version, I'll share what I tested and close the report. If you find something new, I'm happy to reopen it.
   - type: dropdown
     id: app
     attributes:
