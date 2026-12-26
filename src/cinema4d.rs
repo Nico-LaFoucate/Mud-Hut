@@ -273,17 +273,22 @@ fn fallback(em: &Emitter, cfg: &crate::hdpim::Config, prefix: &Path, c: &C4d, di
     Ok(done)
 }
 
+/// What is there to remove: Maxon's installs, and After Effects' record of the add-on.
+fn find(prefix: &Path) -> Result<(Vec<(C4d, PathBuf)>, Vec<Module>)> {
+    let installs = installs_in(&reg_text(prefix))
+        .into_iter()
+        .filter_map(|c| crate::hdpimdb::win_to_prefix(prefix, &c.location).map(|d| (c, d)))
+        .collect();
+    let db = crate::hdpimdb::Db::read(prefix)?.unwrap_or(crate::hdpimdb::Db { products: vec![] });
+    Ok((installs, modules_in(prefix, &db)))
+}
+
 pub fn cmd_remove(em: &Emitter, prefix: &Path, dry_run: bool) -> Result<()> {
     if !prefix.join("drive_c").is_dir() {
         return Err(Failure::new("bad-prefix", crate::failure::EX_BADPREFIX,
                                 format!("{} is not a prefix (no drive_c)", prefix.display())).into());
     }
-    let installs: Vec<(C4d, PathBuf)> = installs_in(&reg_text(prefix))
-        .into_iter()
-        .filter_map(|c| crate::hdpimdb::win_to_prefix(prefix, &c.location).map(|d| (c, d)))
-        .collect();
-    let db = crate::hdpimdb::Db::read(prefix)?.unwrap_or(crate::hdpimdb::Db { products: vec![] });
-    let modules = modules_in(prefix, &db);
+    let (mut installs, mut modules) = find(prefix)?;
     if installs.is_empty() && modules.is_empty() {
         return Err(Failure::new("not-installed", EX_FAIL, "Cinema 4D is not installed in this prefix. Nothing was changed.")
             .with("prefix_changed", false)
@@ -335,8 +340,20 @@ pub fn cmd_remove(em: &Emitter, prefix: &Path, dry_run: bool) -> Result<()> {
         .into());
     }
 
-    let _lock = crate::state::lock(prefix, "remove")?;
+    let mut lock = crate::state::lock(prefix, "remove")?;
     crate::update::quiesce(em, prefix)?;
+    if crate::update::finish_cut_off(em, prefix, &mut lock)? {
+        // An update of After Effects that was cut off was undone first: its record may have other modules.
+        (installs, modules) = find(prefix)?;
+        if installs.is_empty() && modules.is_empty() {
+            return Err(Failure::new("not-installed", EX_FAIL,
+                                    "The last update of After Effects had stopped before it finished and was undone. Cinema 4D is not \
+                                     installed in this prefix now, so there was nothing to remove.")
+                .with("prefix_changed", true)
+                .with("app", "cinema-4d")
+                .into());
+        }
+    }
     let cfg = crate::hdpim::discover(&crate::download::repo_tools_dir()?, crate::download::accc_packages_dir(em)?, Some(prefix))?;
     let mut removed: Vec<Value> = Vec::new();
 
@@ -523,5 +540,32 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].product.codex, "26.3");
         assert_eq!(m[0].hook.as_deref(), Some(Path::new("/pfx/drive_c/Program Files/Common Files/Adobe/Keyfiles/AfterEffects/26/CustomHook/win")));
+    }
+
+    // Every job that changes the prefix first settles an update that was cut off (update::finish_cut_off), and this one
+    // then looks again: the record it puts back can have other modules than the half-updated one.
+    #[test]
+    fn a_cut_off_update_is_undone_before_anything_is_removed() {
+        let p = std::env::temp_dir().join(format!("mudhut-c4d-cutoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        let rel = "drive_c/Program Files/Adobe/Adobe After Effects 2026";
+        let exe = p.join(rel).join("Support Files/AfterFX.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let record = |build: &str, modules: &str| {
+            crate::hdpimdb::tests::make_db(&p.join(crate::hdpimdb::DB_REL),
+                                           &[("AEFT", build, &[("BaseVersion", "26.0"), ("BuildVersion", build), ("modules", modules)], &[])]);
+        };
+        std::fs::write(&exe, b"old exe").unwrap();
+        record("26.3.0.87", "AEFT-ObjectMask");
+        crate::snapshot::create(&p, "aftereffects", "AEFT", Some("26.3.0.87"), Some("26.5.0.89"),
+                                crate::snapshot::scope(&p, rel, None, &[])).unwrap();
+        std::fs::write(&exe, b"half new exe").unwrap();
+        record("26.3.0.87", "AEFT-ObjectMask,AEFT-maxon");
+        let e = cmd_remove(&Emitter::new(true), &p, false).unwrap_err();
+        let f = e.downcast_ref::<Failure>().unwrap();
+        assert_eq!((f.code, f.message.contains("was undone")), ("not-installed", true), "{}", f.message);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old exe");
+        assert_eq!(crate::snapshot::list(&p)[0].1.state, "rolled-back");
+        let _ = std::fs::remove_dir_all(&p);
     }
 }
