@@ -250,6 +250,9 @@ pub struct Expect {
     /// A module uninstall (`build` = the installed build): the (sap, base) row must stay at that
     /// build and its `modules` must no longer list this module.
     pub without_module: Option<String>,
+    /// Modules the record must list afterwards (`mudhut speech-packs add`: the ones it had and the
+    /// new ones). Empty: not checked.
+    pub with_modules: Vec<String>,
 }
 
 /// Full install: prereqs -> seed runtime -> HDPIM install -> verify. `packages_dir`
@@ -826,7 +829,14 @@ fn record_matches(prefix: &Path, expect: &Expect) -> (bool, String) {
                         seen = format!("{seen} with module {m} still recorded");
                     }
                 }
-                let module_gone = match (&expect.without_module, p) {
+                let missing: Vec<&str> = match p {
+                    Some(p) => expect.with_modules.iter().filter(|m| !p.modules().contains(m)).map(String::as_str).collect(),
+                    None => vec![],
+                };
+                if !missing.is_empty() {
+                    seen = format!("{seen} without module(s) {}", missing.join(", "));
+                }
+                let module_gone = missing.is_empty() && match (&expect.without_module, p) {
                     (Some(m), Some(p)) => !p.modules().iter().any(|x| x == m),
                     _ => true,
                 };

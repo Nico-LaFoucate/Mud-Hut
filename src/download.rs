@@ -71,6 +71,7 @@ pub fn install(
     let (lang, why) = crate::lang::choose(opts.language.as_deref(), crate::lang::desktop_language().as_deref(),
                                           &crate::lang::available(&manifest))?;
     em.note(&format!("install language: {why}"));
+    let opts = &with_speech_packs(opts, &manifest, cat.name)?;
     let mut plan = crate::feed::plan_with(&build, &manifest, &lang, opts);
     // Installing over a recorded copy of the same version (a newer build of it): keep the modules
     // Adobe's record lists, as an update does. A prefix whose After Effects has Cinema 4D keeps it;
@@ -78,7 +79,7 @@ pub fn install(
     let recorded = recorded_modules(prefix, &plan.sap, &plan.base_version);
     if recorded.iter().any(|m| plan.skipped_modules.contains(m)) {
         let mut o = opts.clone();
-        o.keep_modules.extend(recorded);
+        o.keep_modules.extend(recorded.clone());
         plan = crate::feed::plan_with(&build, &manifest, &lang, &o);
     }
     if !plan.skipped_modules.is_empty() {
@@ -111,6 +112,14 @@ pub fn install(
     // Already installed: re-running a finished install downloaded gigabytes and then failed in
     // Adobe's installer (HDPIM 130, "already installed").
     if already_installed(prefix, &plan) {
+        let new: Vec<&str> = opts.with_modules.iter().filter(|m| !recorded.contains(m)).filter_map(|m| m.split_once("-esl_lp_").map(|(_, l)| l)).collect();
+        if !new.is_empty() {
+            return Err(crate::failure::Failure::new("already-installed", crate::failure::EX_FAIL, format!(
+                "{} {} is already installed. Add its speech-to-text packs with `mudhut speech-packs add {} --app {} --prefix {}`. Nothing was changed.",
+                cat.name, plan.product_version, new.join(" "), cat.id, prefix.display()))
+                .with("prefix_changed", false)
+                .into());
+        }
         em.note(&format!("{} {} is already installed in {}", cat.name, plan.product_version, prefix.display()));
         let mut result = serde_json::json!({
             "ok": true, "already_installed": true, "method": "download", "app": cat.id,
@@ -219,7 +228,7 @@ pub fn install(
 }
 
 /// Clears this process's install record from state.json when the install ends, however it ends.
-struct ClearInProgress<'a>(&'a Path);
+pub(crate) struct ClearInProgress<'a>(pub(crate) &'a Path);
 
 impl Drop for ClearInProgress<'_> {
     fn drop(&mut self) {
@@ -415,6 +424,7 @@ pub(crate) fn hdpim_install_and_provision_opts(
         base: plan.base_version.clone(),
         build: Some(plan.product_version.clone()),
         without_module: None,
+        with_modules: plan.modules.iter().filter(|m| m.contains("-esl_lp_")).cloned().collect(),
     };
     let exe = crate::hdpim::install(em, &cfg, prefix, cat, &expect, driver_xml, products, dry_run)?;
 
@@ -559,13 +569,21 @@ pub(crate) fn uninstall_product(
     let platform = old.meta.get("Platform").cloned().unwrap_or_else(|| "win64".into());
     let dir = std::env::temp_dir().join(format!("mudhut-uninstall-{}-{}", std::process::id(), codex));
     let xml = crate::driver::write_uninstall_xml(&dir, name, &old.sap, &codex, &base, &platform)?;
-    let expect = crate::hdpim::Expect { sap: old.sap.clone(), base, build: None, without_module: None };
+    let expect = crate::hdpim::Expect { sap: old.sap.clone(), base, build: None, without_module: None, with_modules: vec![] };
     let r = crate::hdpim::run_hdpim(em, cfg, prefix, crate::hdpim::Op::Uninstall, &xml, &dir, &expect, cat);
     let _ = fs::remove_dir_all(&dir);
     if r.is_ok() {
         crate::snapshot::retire(prefix, old);
     }
     r.map(|_| ())
+}
+
+/// `opts` with the packs of `--speech-pack` as modules of this build. Err names the languages there are.
+pub(crate) fn with_speech_packs(opts: &crate::feed::PlanOpts, manifest: &crate::feed::Manifest, app: &str) -> Result<crate::feed::PlanOpts> {
+    let mut o = opts.clone();
+    let packs = crate::speechpacks::choose_packs(&crate::speechpacks::packs_in(manifest), &o.speech_langs, app)?;
+    o.with_modules.extend(packs.into_iter().map(|p| p.module));
+    Ok(o)
 }
 
 /// The modules Adobe's record lists for (sap, base) in `prefix`; empty without a record.
@@ -589,7 +607,7 @@ fn skipped_names(manifest: &crate::feed::Manifest, ids: &[String]) -> String {
         })
         .collect();
     if speech > 0 {
-        parts.push(format!("{speech} speech-to-text language pack(s) (ask with --speech-packs)"));
+        parts.push(format!("{speech} speech-to-text language pack(s) (Speech to Text needs the one for the language that is spoken: --speech-pack en, or later `mudhut speech-packs add en`; all of them: --speech-packs)"));
     }
     parts.join(", ")
 }

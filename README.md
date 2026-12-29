@@ -54,12 +54,31 @@ mudhut snapshots --prefix <dir>                     # list the rollback copies k
 mudhut remove <app> --prefix <dir> [--version <year>]   # remove an app with Adobe's own uninstaller; your settings stay [--dry-run]
 mudhut remove cinema-4d --prefix <dir>              # remove Cinema 4D, which After Effects installs as an add-on; After Effects stays [--dry-run]
 
+# Speech to Text languages for Premiere Pro and Media Encoder (about 900 MB each):
+mudhut speech-packs --prefix <dir>                  # which packs are installed, and which ones there are
+mudhut speech-packs add en pt --prefix <dir>        # add English and Portuguese [--app premiere|mediaencoder] [--version <year>] [--dry-run]
+mudhut speech-packs remove pt --prefix <dir>        # remove one with Adobe's own uninstaller
+
 # A new yearly version beside the old one (optionally removing the previous one afterwards, or the one you name):
 mudhut install <app> --method download --prefix <dir> --version <major> [--remove-previous[=<year>]]
 ```
 
-Premiere Pro and Media Encoder installs leave out the speech-to-text language packs (about
-14.5 GB), as Creative Cloud does; `--speech-packs` adds them.
+### Speech to Text needs a language pack
+
+Premiere Pro and Media Encoder transcribe speech with a language pack, one per spoken language, 16 in
+all. Installs leave them out (all of them are about 14.5 GB). On Windows, Creative Cloud downloads the
+missing one when Premiere asks for it; without Creative Cloud nobody answers, and Transcribe stays on
+empty cards ("Estimated: -"). Install the languages you need:
+
+```sh
+mudhut speech-packs add en --prefix <dir>                                     # an installed app
+mudhut install premiere --method download --speech-pack en --prefix <dir>     # a new install
+```
+
+A language is a code from `mudhut speech-packs --prefix <dir>`, its English name or a locale
+(`pt`, `portuguese`, `pt_BR`). Premiere Pro and Media Encoder each have their own packs, and so does
+each yearly version. The packs come from Adobe for exactly the build you have; Adobe's installer adds
+them once your Adobe apps are closed. Updates keep them. `--speech-packs` installs all 16.
 
 After Effects installs leave out Cinema 4D (Adobe's "Cinema 4D by Maxon" add-on, about 1.8 GB),
 as Creative Cloud does unless you tick it; `--cinema-4d` adds it. Only the Cineware effect and

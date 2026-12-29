@@ -29,16 +29,16 @@ fn year_in(path: &str) -> Option<String> {
 
 /// One installed version of the app as Adobe's record has it.
 #[derive(Clone, Debug)]
-struct Target {
-    product: crate::hdpimdb::Product,
-    build: String,
-    year: Option<String>,
+pub(crate) struct Target {
+    pub(crate) product: crate::hdpimdb::Product,
+    pub(crate) build: String,
+    pub(crate) year: Option<String>,
     /// The app folder (Windows path) from the record's AppLaunch.
-    dir: Option<String>,
+    pub(crate) dir: Option<String>,
 }
 
 impl Target {
-    fn from(p: &crate::hdpimdb::Product) -> Target {
+    pub(crate) fn from(p: &crate::hdpimdb::Product) -> Target {
         let launch = p.app_launch();
         let dir = launch.as_deref().and_then(|l| l.rsplit_once('\\').map(|(d, _)| d.to_string()));
         Target {
@@ -50,7 +50,7 @@ impl Target {
     }
 
     /// `--version` names it: its year ("2026"), major ("26"), build ("26.5.2.2") or codex ("26.5").
-    fn matches(&self, v: &str) -> bool {
+    pub(crate) fn matches(&self, v: &str) -> bool {
         let v = v.trim();
         self.year.as_deref() == Some(v)
             || crate::version::eq(&self.build, v)
@@ -58,7 +58,7 @@ impl Target {
             || v.parse::<u64>().is_ok_and(|m| m < 1000 && crate::version::major(&self.build) == m)
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match &self.year {
             Some(y) => format!("{y} ({})", self.build),
             None => self.build.clone(),

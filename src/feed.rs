@@ -212,6 +212,9 @@ pub struct PlanOpts {
     pub major: Option<u64>,
     /// Include the speech-to-text language packs (default off, as in Creative Cloud).
     pub speech_packs: bool,
+    /// Single speech-to-text packs by language (`install --speech-pack pt`), as the user typed them;
+    /// `download::with_speech_packs` turns them into `with_modules` once the manifest is known.
+    pub speech_langs: Vec<String>,
     /// Modules asked for by id that are otherwise left out: a module Adobe installs only with the
     /// user's consent (`install --cinema-4d` = [`CINEMA_4D_MODULE`]).
     pub with_modules: Vec<String>,

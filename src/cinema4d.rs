@@ -409,7 +409,8 @@ pub fn cmd_remove(em: &Emitter, prefix: &Path, dry_run: bool) -> Result<()> {
         let xml = crate::driver::write_uninstall_modules_xml(&dir, "After Effects", &p.sap, &p.codex, &base, &platform,
                                                              &[crate::feed::CINEMA_4D_MODULE.to_string()])?;
         let expect = crate::hdpim::Expect { sap: p.sap.clone(), base, build: Some(build.clone()),
-                                            without_module: Some(crate::feed::CINEMA_4D_MODULE.to_string()) };
+                                            without_module: Some(crate::feed::CINEMA_4D_MODULE.to_string()),
+                                            with_modules: vec![] };
         let r = crate::hdpim::run_hdpim(em, &cfg, prefix, crate::hdpim::Op::Uninstall, &xml, &dir, &expect, &ae);
         let _ = std::fs::remove_dir_all(&dir);
         r?;

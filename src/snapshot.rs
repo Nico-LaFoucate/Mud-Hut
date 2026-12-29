@@ -178,7 +178,7 @@ pub fn list(prefix: &Path) -> Vec<(PathBuf, Meta)> {
 
 /// The prefix's Windows user ("nuck", "steamuser"): the one folder under drive_c/users that is
 /// not Public.
-fn prefix_user(prefix: &Path) -> Option<String> {
+pub(crate) fn prefix_user(prefix: &Path) -> Option<String> {
     fs::read_dir(prefix.join("drive_c/users")).ok()?.flatten().find_map(|e| {
         let n = e.file_name().to_string_lossy().to_string();
         (n != "Public" && e.path().is_dir()).then_some(n)
