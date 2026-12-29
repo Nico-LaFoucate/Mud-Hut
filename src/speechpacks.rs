@@ -424,14 +424,23 @@ fn modules_now(prefix: &Path, sap: &str, base: &str) -> Vec<String> {
     }
 }
 
+/// How a running `add` is named in state.json (`neutron launch` and Collider show it).
+const LABEL: &str = "Speech to Text (";
+
 /// The packs are in already: what a run that was cut off after Adobe's installer still had to do (set
 /// the prefix up, delete the download). None when there was nothing left, or another job is at work.
 fn finish_earlier(em: &Emitter, o: &Opts, products: &Path) -> Result<Option<bool>> {
     let unprovisioned = o.prefix.join(crate::install::PROVISION_INCOMPLETE).exists();
-    if (o.keep_download || !products.exists()) && !unprovisioned {
+    if (o.keep_download || !products.exists()) && !unprovisioned && !cut_off(&crate::state::read_state(&o.prefix)) {
         return Ok(None);
     }
     let Ok(_lock) = crate::state::lock(&o.prefix, "speech-packs") else { return Ok(None) };
+    // Read again under the lock: what is still recorded now belongs to a run that is gone.
+    let mut st = crate::state::read_state(&o.prefix);
+    if cut_off(&st) {
+        st.in_progress = None;
+        let _ = crate::state::write_state(&o.prefix, &st);
+    }
     let mut done = None;
     if unprovisioned && !crate::busy::scan(&o.prefix).blocking() {
         em.progress("provision", 95, "neutron prefix provision");
@@ -443,6 +452,11 @@ fn finish_earlier(em: &Emitter, o: &Opts, products: &Path) -> Result<Option<bool
         in_use.remove(em, &[]);
     }
     Ok(done)
+}
+
+/// Whether the prefix's state names a run of `add` (its own label; an install's or update's is not ours).
+fn cut_off(st: &crate::state::State) -> bool {
+    st.in_progress.as_ref().and_then(|p| p.label.as_deref()).is_some_and(|l| l.starts_with(LABEL))
 }
 
 fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
@@ -527,7 +541,7 @@ fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
         stage: "download".into(),
         log: String::new(),
         prefix_held: Some(false),
-        label: Some(format!("Speech to Text ({}) for {}", names(&packs), app.name)),
+        label: Some(format!("{LABEL}{}) for {}", names(&packs), app.name)),
     });
     let _ = crate::state::write_state(prefix, &st);
     let _clear = crate::download::ClearInProgress(prefix);
@@ -596,7 +610,8 @@ fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
         if !o.keep_download {
             in_use.remove(em, &[]);
         }
-        return Err(Failure::new(code, EX_FAIL, format!("{what} Try again; the pack is downloaded anew.\n{e:#}"))
+        let again = if o.keep_download { "The download was kept." } else { "Try again; the pack is downloaded anew." };
+        return Err(Failure::new(code, EX_FAIL, format!("{what} {again}\n{e:#}"))
             .with("prefix_changed", !added.is_empty())
             .with("added", json!(added))
             .into());
@@ -730,6 +745,18 @@ pub fn cmd(em: &Emitter, o: &Opts) -> Result<()> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_a_language_pack_run_counts_as_cut_off_here() {
+        let state = |label: Option<&str>| crate::state::State {
+            in_progress: Some(crate::state::InProgress { pid: 1, command: "install".into(), label: label.map(String::from), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(cut_off(&state(Some("Speech to Text (English) for Premiere Pro"))));
+        assert!(!cut_off(&state(Some("Premiere Pro"))));
+        assert!(!cut_off(&state(None)));
+        assert!(!cut_off(&crate::state::State::default()));
+    }
 
     /// Premiere Pro 27.0.0.88, trimmed: Adobe's own ids, names and sizes.
     fn manifest() -> Manifest {
