@@ -967,12 +967,17 @@ fn app_gone(prefix: &Path, meta: &Meta) -> bool {
     meta.state == "committed" && matches!(Db::read(prefix), Ok(Some(db)) if !db.products.iter().any(|p| is_own(meta, p)))
 }
 
-/// Adobe's uninstaller removed `product`: its copies are never put back again.
+/// Adobe's uninstaller removed `product`: its copies are never put back again. Those of finished updates
+/// are deleted: such a copy is as big as the app (13 GB for Premiere Pro), so removing the app would
+/// free nothing. One of an update that was cut off stays, marked: it may hold files the prefix lacks.
 pub fn retire(prefix: &Path, product: &Product) {
     for (dir, mut m) in list(prefix) {
         if is_own(&m, product) && (m.state == "committed" || m.unfinished()) {
+            let finished = m.state == "committed";
             m.state = "app-removed".into();
-            let _ = write_meta(&dir, &m);
+            if write_meta(&dir, &m).is_ok() && finished {
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
     }
 }
@@ -1525,8 +1530,15 @@ mod tests {
         let db = Db::read(&p).unwrap().unwrap();
         retire(&p, db.product("PPRO", "26.0").unwrap());
         assert!(pick(&p, None, None).is_some(), "another app's copy");
+        assert!(dir.is_dir());
+        // Of an update that was cut off: marked, not deleted.
+        let cut = root(&p).join("cut-off");
+        fs::create_dir_all(&cut).unwrap();
+        write_meta(&cut, &Meta { id: "cut-off".into(), state: "rollback-failed".into(), ..meta.clone() }).unwrap();
         retire(&p, db.product("AUDT", "26.0").unwrap());
         assert!(pick(&p, None, None).is_none());
+        assert!(!dir.exists(), "it would keep the app's size on disk");
+        assert!(cut.is_dir());
         let _ = fs::remove_dir_all(&p);
     }
 
