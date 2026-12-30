@@ -231,6 +231,11 @@ impl State {
         self.went_back.retain(|w| !same_year(w, sap, build));
         self.went_back.push(WentBack { app: app.into(), sap: sap.into(), build: build.into(), at: crate::clock::now() });
     }
+    /// Mud Hut's last job on `app` that names `build` updated it to that (as far as the history goes back).
+    pub fn updated_to(&self, app: &str, build: &str) -> bool {
+        self.history.iter().rev().find(|h| h.app == app && [&h.from, &h.to].into_iter().flatten().any(|v| crate::version::eq(v, build)))
+            .is_some_and(|h| h.state == "updated" && h.to.as_deref().is_some_and(|t| crate::version::eq(t, build)))
+    }
     /// The app was updated to `build` after all.
     pub fn forget_went_back(&mut self, sap: &str, build: &str) {
         self.went_back.retain(|w| !same_year(w, sap, build) || crate::version::cmp(build, &w.build).is_lt());
@@ -305,6 +310,11 @@ mod tests {
         assert_eq!(st.went_back.len(), 2, "an older build does not end it");
         st.forget_went_back("PPRO", "27.0.1.4");
         assert_eq!(st.went_back.iter().map(|w| w.build.as_str()).collect::<Vec<_>>(), ["26.5.0.9"], "the other year keeps its own");
+        let job = |from: &str, to: &str, state: &str| LastUpdate { app: "premiere".into(), state: state.into(), from: Some(from.into()), to: Some(to.into()), ..Default::default() };
+        st.history = vec![job("27.0.0.40", "27.0.1.4", "updated")];
+        assert!(st.updated_to("premiere", "27.0.1.4") && !st.updated_to("premiere", "27.0.0.40"));
+        st.history.push(job("27.0.1.4", "27.0.0.40", "rolled_back"));
+        assert!(!st.updated_to("premiere", "27.0.1.4") && !st.updated_to("premiere", "27.0.0.40"));
         // A state file from before 0.3.17 has none, and none is written.
         let old: State = serde_json::from_str(r#"{"schema":1,"history":[]}"#).unwrap();
         assert!(old.went_back.is_empty() && !serde_json::to_string(&old).unwrap().contains("went_back"));

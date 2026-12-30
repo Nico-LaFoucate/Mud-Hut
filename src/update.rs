@@ -1049,7 +1049,7 @@ fn which(cmd: &str) -> Option<PathBuf> {
 
 // ------------------------------------------------------------------- rollback / snapshots
 
-pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: Option<&str>) -> Result<()> {
+pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: Option<&str>, with_later: bool) -> Result<()> {
     let prefix = Path::new(prefix_s);
     if !prefix.join("drive_c").is_dir() {
         return Err(Failure::new("bad-prefix", crate::failure::EX_BADPREFIX, format!("{} is not a prefix (it has no drive_c folder).", prefix.display())).with("prefix_changed", false).into());
@@ -1061,7 +1061,7 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
         return Err(busy_failure(&busy, "Rolling back"));
     }
     crate::snapshot::note_cut_off(prefix);
-    let Some((dir, mut meta)) = crate::snapshot::pick(prefix, app, snapshot) else {
+    let Some((dir, meta)) = crate::snapshot::pick(prefix, app, snapshot) else {
         return Err(Failure::new(
             "no-snapshot",
             EX_FAIL,
@@ -1073,16 +1073,24 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
         .with("prefix_changed", false)
         .into());
     };
-    crate::snapshot::check_order(prefix, &meta)?;
-    crate::snapshot::check_unchanged(prefix, &dir, &meta)?;
+    // Every step is checked before the first one changes anything.
+    let steps = if with_later {
+        let steps = crate::snapshot::Copies::read(prefix).plan(&meta).map_err(|no| no.failure())?;
+        crate::snapshot::check_copies(prefix, &steps)?;
+        steps
+    } else {
+        crate::snapshot::check_order(prefix, &meta)?;
+        crate::snapshot::check_unchanged(prefix, &dir, &meta)?;
+        vec![(dir, meta.clone())]
+    };
     let log = state::log_path(prefix);
     let _ = em.attach_log(&log);
-    em.set_app(Some(&meta.app));
     let mut st = state::read_state(prefix);
     st.in_progress = Some(state::InProgress {
         pid: std::process::id(),
         command: "rollback".into(),
-        apps: vec![meta.app.clone()],
+        // The app the user chose first: it names the job.
+        apps: std::iter::once(&meta.app).chain(steps.iter().map(|(_, m)| &m.app).filter(|a| **a != meta.app)).cloned().collect(),
         started_at: crate::clock::now(),
         stage: "rollback".into(),
         log: log.display().to_string(),
@@ -1090,74 +1098,136 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
         label: None,
     });
     let _ = state::write_state(prefix, &st);
-    em.progress("rollback", 5, &format!("putting back {} {}", name_of(&meta.app), meta.from.clone().unwrap_or_default()));
-    quiesce(em, prefix)?;
-    let r = crate::snapshot::restore(prefix, &dir, &mut meta, When::Later);
-    let notes = match r {
-        Ok(n) => n,
-        Err(e) => {
-            st.in_progress = None;
-            let _ = state::write_state(prefix, &st);
-            // Nothing was moved, and another try would not help.
-            if crate::failure::find(&e).is_some_and(|f| f.code == "snapshot-linked") {
-                return Err(e);
-            }
-            return Err(Failure::new("rollback-failed", EX_ROLLBACK_FAILED, format!("Putting the previous version back failed ({e:#}). The copy is kept in {}; run the rollback again to finish it.", dir.display())).into());
-        }
-    };
-    em.progress("provision", 60, "neutron prefix provision");
-    let provisioned = crate::install::provision_quiet(prefix, stamped_wine(prefix).as_deref()).is_ok();
-    // Check the program file is the old one again.
-    let mut ok = true;
-    let mut msg = String::new();
-    if let (Some(cat), Some(from)) = (crate::catalog::find(&meta.app), meta.from.as_deref()) {
-        // Yearly versions sit side by side; an update never changes the major, so `from`'s major
-        // names the install this snapshot belongs to.
-        let year_of = |a: &InstalledApp| a.version.as_deref().map(crate::version::major) == Some(crate::version::major(from));
-        let exe = crate::inventory::inventory(prefix_s).ok().and_then(|i| {
-            let mut same: Vec<InstalledApp> = i.apps.into_iter().filter(|a| a.id == meta.app).collect();
-            let at = same.iter().position(year_of).unwrap_or(0);
-            (!same.is_empty()).then(|| same.swap_remove(at)).and_then(|a| a.exe)
-        });
-        if let Some(v) = exe.as_deref().and_then(crate::pe::file_version_string) {
-            if crate::version::key(&v).get(..2) != crate::version::key(from).get(..2) {
-                ok = false;
-                msg = format!("The rollback finished, but {} reports {v} instead of {from}.", cat.name);
-            }
-        }
+    let quiet = quiesce(em, prefix);
+    if quiet.is_err() {
+        st.in_progress = None;
+        let _ = state::write_state(prefix, &st);
     }
+    quiet?;
+    let r = put_back_all(em, prefix, &meta.id, &steps, &mut st, &log.display().to_string());
+    em.set_app(Some(&meta.app));
+    // Also for the ones that went back before a step failed.
+    let mut provisioned = false;
+    if !r.back.is_empty() {
+        em.progress("provision", 60, "neutron prefix provision");
+        provisioned = crate::install::provision_quiet(prefix, stamped_wine(prefix).as_deref()).is_ok();
+    }
+    // Check the program files are the old ones again.
+    let wrong: Vec<String> = r.back.iter().filter_map(|m| other_version(prefix_s, m)).collect();
     st.in_progress = None;
-    if let Some(to) = &meta.to {
-        st.add_went_back(&meta.app, &meta.sap, to);
+    if r.failed.is_none() {
+        if let (false, Some(l)) = (wrong.is_empty(), st.last_update.as_mut()) {
+            (l.ok, l.message) = (false, wrong.join(" "));
+            if let Some(h) = st.history.last_mut() {
+                *h = l.clone();
+            }
+        }
     }
-    let lu = state::LastUpdate {
-        ok,
-        app: meta.app.clone(),
-        state: "rolled_back".into(),
-        message: if ok { format!("{} was put back to {}.", name_of(&meta.app), meta.from.clone().unwrap_or_default()) } else { msg.clone() },
-        at: crate::clock::now(),
-        from: meta.to.clone(),
-        to: meta.from.clone(),
-        log: Some(log.display().to_string()),
-    };
-    st.history.push(lu.clone());
-    st.last_update = Some(lu);
     let _ = state::write_state(prefix, &st);
     em.set_app(None);
+    if let Some((failed, e)) = r.failed {
+        // Nothing was moved, and another try would not help.
+        if r.back.is_empty() && crate::failure::find(&e).is_some_and(|f| f.code == "snapshot-linked") {
+            return Err(e);
+        }
+        let names = |ms: &mut dyn Iterator<Item = &crate::snapshot::Meta>| ms.map(|m| format!("{} {}", name_of(&m.app), m.from.as_deref().map(crate::version::label).unwrap_or_default())).collect::<Vec<_>>();
+        let back = names(&mut r.back.iter());
+        let not = names(&mut steps.iter().map(|(_, m)| m).filter(|m| !r.back.iter().any(|b| b.id == m.id)));
+        let (dir, m) = &steps[failed];
+        let so_far = if back.is_empty() { String::new() } else { format!(" Back already: {}. Not back yet: {}.", back.join(", "), not.join(", ")) };
+        return Err(Failure::new(
+            "rollback-failed",
+            EX_ROLLBACK_FAILED,
+            format!("Putting the previous version of {} back failed ({e:#}).{so_far} The copy is kept in {}; run the rollback again to finish it.", name_of(&m.app), dir.display()),
+        )
+        .with("failed_app", m.app.clone())
+        .with("went_back", json!(r.back.iter().map(step_json).collect::<Vec<_>>()))
+        .with("not_back", json!(steps.iter().map(|(_, m)| m).filter(|m| !r.back.iter().any(|b| b.id == m.id)).map(step_json).collect::<Vec<_>>()))
+        .into());
+    }
     if !em.is_json() {
-        outln!("{} put back to {}", meta.app, meta.from.clone().unwrap_or_default());
-        for n in &notes {
+        for m in &r.back {
+            outln!("{} put back to {}", m.app, m.from.clone().unwrap_or_default());
+        }
+        for n in &r.notes {
             outln!("  {n}");
         }
     }
+    let ok = wrong.is_empty();
     em.result(&json!({
         "ok": ok, "prefix": prefix_s, "app": meta.app, "snapshot": meta.id,
-        "from": meta.to, "to": meta.from, "provisioned": provisioned, "notes": notes, "message": msg,
+        "from": meta.to, "to": meta.from, "provisioned": provisioned, "notes": r.notes, "message": wrong.join(" "),
+        // Updated after it, so they went back too; `update --all` updates them again.
+        "went_along": r.back.iter().filter(|m| m.id != meta.id).map(step_json).collect::<Vec<_>>(),
     }));
     if !ok {
         std::process::exit(EX_FAIL as i32);
     }
     Ok(())
+}
+
+/// One app of a rollback with later updates, for `--json` (`from`: the version it leaves).
+pub(crate) fn step_json(m: &crate::snapshot::Meta) -> Value {
+    json!({"app": m.app, "name": name_of(&m.app), "from": m.to, "to": m.from,
+           "from_label": m.to.as_deref().map(crate::version::label), "to_label": m.from.as_deref().map(crate::version::label)})
+}
+
+struct PutBack {
+    /// In the order they went back.
+    back: Vec<crate::snapshot::Meta>,
+    notes: Vec<String>,
+    /// The step that failed; the ones after it were not touched.
+    failed: Option<(usize, anyhow::Error)>,
+}
+
+/// Put `steps` back in order, stopping at the first that fails. Each one that is back is recorded at
+/// once; only the app of copy `target` is remembered as gone back from (`went_back`): `update --all`
+/// brings the others up to date again.
+fn put_back_all(em: &Emitter, prefix: &Path, target: &str, steps: &[crate::snapshot::Step], st: &mut state::State, log: &str) -> PutBack {
+    let mut out = PutBack { back: vec![], notes: vec![], failed: None };
+    for (i, (dir, m)) in steps.iter().enumerate() {
+        let mut m = m.clone();
+        em.set_app(Some(&m.app));
+        em.progress("rollback", (5 + 50 * i / steps.len()) as u8, &format!("putting back {} {}", name_of(&m.app), m.from.clone().unwrap_or_default()));
+        match crate::snapshot::restore(prefix, dir, &mut m, When::Later) {
+            Ok(notes) => out.notes.extend(notes),
+            Err(e) => {
+                out.failed = Some((i, e));
+                return out;
+            }
+        }
+        if let (true, Some(to)) = (m.id == target, &m.to) {
+            st.add_went_back(&m.app, &m.sap, to);
+        }
+        let lu = state::LastUpdate {
+            ok: true,
+            app: m.app.clone(),
+            state: "rolled_back".into(),
+            message: format!("{} was put back to {}.", name_of(&m.app), m.from.clone().unwrap_or_default()),
+            at: crate::clock::now(),
+            from: m.to.clone(),
+            to: m.from.clone(),
+            log: Some(log.into()),
+        };
+        st.history.push(lu.clone());
+        st.last_update = Some(lu);
+        let _ = state::write_state(prefix, st);
+        out.back.push(m);
+    }
+    out
+}
+
+/// A sentence when the program file of an app that went back is not the version it went back to.
+fn other_version(prefix_s: &str, m: &crate::snapshot::Meta) -> Option<String> {
+    let (cat, from) = (crate::catalog::find(&m.app)?, m.from.as_deref()?);
+    // Yearly versions sit side by side; an update never changes the major, so `from`'s major
+    // names the install this snapshot belongs to.
+    let year_of = |a: &InstalledApp| a.version.as_deref().map(crate::version::major) == Some(crate::version::major(from));
+    let mut same: Vec<InstalledApp> = crate::inventory::inventory(prefix_s).ok()?.apps.into_iter().filter(|a| a.id == m.app).collect();
+    let at = same.iter().position(year_of).unwrap_or(0);
+    let exe = (!same.is_empty()).then(|| same.swap_remove(at)).and_then(|a| a.exe)?;
+    let v = crate::pe::file_version_string(&exe)?;
+    (crate::version::key(&v).get(..2) != crate::version::key(from).get(..2)).then(|| format!("The rollback finished, but {} reports {v} instead of {from}.", cat.name))
 }
 
 pub fn cmd_snapshots(em: &Emitter, prefix_s: &str, prune: bool, keep: usize) -> Result<()> {
@@ -1285,6 +1355,87 @@ mod tests {
             drop(lock);
             let _ = std::fs::remove_dir_all(&p);
         }
+    }
+
+    /// "Update all" updated Premiere Pro, After Effects and Photoshop; Premiere Pro goes back.
+    #[test]
+    fn going_back_takes_the_later_updates_along_and_a_failure_midway_can_be_finished() {
+        use crate::snapshot::{commit, create, prune, root, scope, stored, Copies};
+        let p = temp_prefix("with-later");
+        let caps = p.join(crate::hdpimdb::DB_REL);
+        let apps = [("premiere", "PPRO", "Premiere Pro", "27.0.0.40", "27.0.1.4"), ("aftereffects", "AEFT", "After Effects", "27.0.0.10", "27.0.1.2"), ("photoshop", "PHSP", "Photoshop", "28.0.0.20", "28.0.1.9")];
+        let rel = |name: &str| format!("drive_c/Program Files/Adobe/Adobe {name} 2027");
+        let exe = |name: &str| p.join(rel(name)).join("app.exe");
+        let read = |name: &str| std::fs::read_to_string(exe(name)).unwrap();
+        let record = |builds: &[&str]| {
+            let base = |b: &str| format!("{}.0", crate::version::major(b));
+            let bases: Vec<String> = builds.iter().map(|b| base(b)).collect();
+            let metas: Vec<[(&str, &str); 2]> = builds.iter().zip(&bases).map(|(b, v)| [("BaseVersion", v.as_str()), ("BuildVersion", *b)]).collect();
+            let rows: Vec<_> = builds.iter().zip(&metas).zip(&apps).map(|((b, m), a)| (a.1, *b, &m[..], &[][..])).collect();
+            let _ = std::fs::remove_file(&caps);
+            crate::hdpimdb::tests::make_db(&caps, &rows);
+        };
+        let builds = || -> Vec<String> { crate::hdpimdb::Db::read(&p).unwrap().unwrap().products.iter().map(|x| x.build().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>().into_iter().collect() };
+        let mut now: Vec<&str> = apps.iter().map(|a| a.3).collect();
+        record(&now);
+        for a in &apps {
+            std::fs::create_dir_all(p.join(rel(a.2))).unwrap();
+            std::fs::write(exe(a.2), a.3).unwrap();
+        }
+        let mut update = |i: usize, now: &mut Vec<&'static str>| {
+            std::thread::sleep(Duration::from_millis(1100));
+            let a = apps[i];
+            let (d, mut m) = create(&p, a.0, a.1, Some(a.3), Some(a.4), scope(&p, &rel(a.2), None, &[])).unwrap();
+            std::fs::write(exe(a.2), a.4).unwrap();
+            now[i] = a.4;
+            record(now);
+            commit(&p, &d, &mut m).unwrap();
+            prune(&p, Some(a.0), 1, Some(&m.id));
+            m
+        };
+        let pr = update(0, &mut now);
+        let ae = update(1, &mut now);
+        update(2, &mut now);
+        let plan = |a: usize| Copies::read(&p).way_back(apps[a].0, apps[a].1, apps[a].4).unwrap().unwrap();
+        let ids = |s: &[crate::snapshot::Step]| s.iter().map(|(_, m)| m.app.clone()).collect::<Vec<_>>();
+        assert_eq!((ids(&plan(0)), ids(&plan(2))), (vec!["photoshop".into(), "aftereffects".into(), "premiere".into()], vec!["photoshop".to_string()]));
+
+        // After Effects fails half-way: Adobe's record is back, its folder cannot be moved.
+        let em = Emitter::new(true);
+        let mut st = state::State::default();
+        let held = root(&p).join(&ae.id).join("files").join(stored("drive_c/Program Files/Adobe"));
+        let mode = |m| std::fs::set_permissions(&held, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        mode(0o555);
+        let r = put_back_all(&em, &p, &pr.id, &plan(0), &mut st, "log");
+        assert_eq!((r.back.iter().map(|m| m.app.as_str()).collect::<Vec<_>>(), r.failed.as_ref().map(|f| f.0)), (vec!["photoshop"], Some(1)));
+        assert_eq!((read("Photoshop"), read("Premiere Pro")), ("28.0.0.20".into(), "27.0.1.4".into()));
+        assert!(st.went_back.is_empty() && st.last_update.as_ref().unwrap().app == "photoshop");
+
+        // The second run goes on from there.
+        mode(0o755);
+        assert_eq!(ids(&plan(0)), ["aftereffects", "premiere"]);
+        crate::snapshot::check_copies(&p, &plan(0)).unwrap();
+        let r = put_back_all(&em, &p, &pr.id, &plan(0), &mut st, "log");
+        assert!(r.failed.is_none(), "{:?}", r.failed);
+        for a in &apps {
+            assert_eq!(read(a.2), a.3);
+        }
+        assert_eq!(builds(), ["27.0.0.10", "27.0.0.40", "28.0.0.20"]);
+        assert_eq!(st.went_back.iter().map(|w| w.sap.as_str()).collect::<Vec<_>>(), ["PPRO"], "only the app the user chose");
+        assert!(Copies::read(&p).way_back("premiere", "PPRO", "27.0.0.40").is_none());
+
+        // "Update all" brings the other two up again, leaves Premiere Pro, and each can go back again.
+        assert!(st.went_back_from("PPRO", "27.0.1.4") && !st.went_back_from("AEFT", "27.0.1.2") && !st.went_back_from("PHSP", "28.0.1.9"));
+        now = apps.iter().map(|a| a.3).collect();
+        update(1, &mut now);
+        update(2, &mut now);
+        assert_eq!((builds(), read("Premiere Pro")), (vec!["27.0.0.40".into(), "27.0.1.2".into(), "28.0.1.9".into()], "27.0.0.40".into()));
+        assert_eq!((ids(&plan(1)), ids(&plan(2))), (vec!["photoshop".into(), "aftereffects".into()], vec!["photoshop".to_string()]));
+        // And Premiere Pro later: its new copy is the last one.
+        update(0, &mut now);
+        assert_eq!((ids(&plan(0)), ids(&plan(1)).len()), (vec!["premiere".to_string()], 3));
+        assert_eq!(crate::snapshot::list(&p).len(), 3, "one copy per app");
+        let _ = std::fs::remove_dir_all(&p);
     }
 
     #[test]

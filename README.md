@@ -49,7 +49,7 @@ mudhut ledger                                       # show the resolved Adobe en
 mudhut inventory --prefix <dir>                     # which Adobe apps a prefix holds, at which build
 mudhut check-updates --prefix <dir> | --all-prefixes   # newer builds Adobe offers (read-only, safe while apps are open)
 mudhut update --prefix <dir> <app>... | --all       # update in place within the yearly version [--to BUILD] [--no-snapshot] [--dry-run]
-mudhut rollback --prefix <dir> [--app <app>]        # put back the version an update replaced
+mudhut rollback --prefix <dir> [--app <app>] [--with-later]  # put back the version an update replaced
 mudhut snapshots --prefix <dir>                     # list the rollback copies kept in a prefix
 mudhut remove <app> --prefix <dir> [--version <year>]   # remove an app with Adobe's own uninstaller; your settings stay [--dry-run]
 mudhut remove cinema-4d --prefix <dir>              # remove Cinema 4D, which After Effects installs as an add-on; After Effects stays [--dry-run]
@@ -182,8 +182,10 @@ must be closed first.
   puts it back automatically if anything fails; `mudhut rollback` puts it back later. Plug-ins,
   scripts and presets you added to the app's folder since the update stay; what cannot stay in
   place is kept in `<prefix>/.mudhut/kept`, and the command names the folder.
-  Another Adobe app installed, removed or updated in the prefix since then stops the rollback, because all
-  of them share one install record. After a rollback, `mudhut update --all` leaves that build out until a
+  All Adobe apps in a prefix share one install record, so an app updated later has to go back first:
+  `--with-later` does that in one go (each step is checked before the first one), and `mudhut update --all`
+  updates those again. An app installed or removed since then stops the rollback. The newest copy per app
+  and yearly version is kept. After a rollback, `mudhut update --all` leaves that build out until a
   newer one appears; `mudhut update <app>` installs it.
   `--no-snapshot` skips the copy to save disk space.
 - **Newest version.** Installs and updates take Adobe's newest build. Neutron publishes a signed list

@@ -89,7 +89,7 @@ pub fn replace_ci(s: &str, token: &str, with: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Db {
     pub products: Vec<Product>,
 }

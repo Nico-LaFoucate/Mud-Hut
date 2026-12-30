@@ -245,7 +245,8 @@ fn check_prefix(
     let busy = crate::busy::scan(p);
     let (running, last) = crate::state::report(p);
     let runtime = prefix_runtime(p);
-    let went_back = crate::state::read_state(p);
+    let state = crate::state::read_state(p);
+    let copies = crate::snapshot::Copies::read(p);
 
     // Candidates per SAP, parsed once.
     let mut rows: Vec<(InstalledApp, Value)> = Vec::new();
@@ -284,7 +285,7 @@ fn check_prefix(
                 "blocked_reason": blocked_reason,
                 "adopt": a.managed_by == Managed::AdoptNeeded,
                 // `update --all` leaves it out; naming the app still updates it.
-                "went_back": went_back.went_back_from(&a.sap, &t.product_version),
+                "went_back": state.went_back_from(&a.sap, &t.product_version),
             });
         }
         // Yearly versions of the app: Photoshop 28 is 2027 when the 27 here is 2026.
@@ -317,11 +318,22 @@ fn check_prefix(
             })
             .collect();
         let here = iv.as_deref().zip(base.as_deref()).and_then(|(v, b)| list.blocked(&a.sap, b, v));
-        let back = iv.as_deref().and_then(|v| crate::snapshot::way_back(p, &a.id, &a.sap, v));
-        let rollback = back.is_some();
+        // The way back from the installed build: the copies to put back, its own last, or why not.
+        let (back, no_way) = match iv.as_deref().and_then(|v| copies.way_back(&a.id, &a.sap, v)) {
+            Some(Ok(steps)) => (Some(steps), None),
+            Some(Err(no)) => (None, Some(json!({"code": no.code, "apps": no.apps}))),
+            // Mud Hut updated it to this build, but the copy is gone or was turned off.
+            None => (None, iv.as_deref().filter(|v| state.updated_to(&a.id, v)).map(|_| json!({"code": "no-copy", "apps": []}))),
+        };
+        let own = back.as_ref().and_then(|s| s.last()).map(|(_, m)| m);
+        let along: Vec<Value> = back.iter().flat_map(|s| &s[..s.len() - 1]).map(|(_, m)| {
+            let mut j = crate::update::step_json(m);
+            j["year"] = json!(inv.apps.iter().find(|x| x.sap == m.sap && x.version.as_deref().zip(m.to.as_deref()).is_some_and(|(x, t)| crate::version::major(x) == crate::version::major(t))).and_then(|x| x.year));
+            j
+        }).collect();
         let mut notes = a.notes.clone();
         if let (Some(b), Some(v)) = (here, &iv) {
-            let cmd = back.as_ref().map(|m| format!("mudhut rollback --prefix '{prefix}' --snapshot {}", m.id));
+            let cmd = own.map(|m| format!("mudhut rollback --prefix '{prefix}' --snapshot {}{}", m.id, if along.is_empty() { "" } else { " --with-later" }));
             notes.push(blocked_note(&a.name, v, b.why(), t.update.map(|c| c.product_version.as_str()), cmd.as_deref()));
         }
         if iv.is_none() || base.is_none() {
@@ -332,12 +344,15 @@ fn check_prefix(
             "installed": {
                 "version": iv, "base": base, "year": a.year, "managed_by": a.managed_by,
                 "label": iv.as_deref().map(crate::version::label), "dir": a.dir,
-                "blocked_reason": here.map(|b| b.why()), "rollback": rollback,
-                // What `mudhut rollback --snapshot ID` puts back over it, now.
-                "rollback_to": back.as_ref().map(|m| json!({
+                "blocked_reason": here.map(|b| b.why()), "rollback": own.is_some(),
+                // What `mudhut rollback --snapshot ID --with-later` puts back over it, now, and the
+                // apps updated after it, which go back first.
+                "rollback_to": own.map(|m| json!({
                     "version": m.from, "label": m.from.as_deref().map(crate::version::label),
-                    "snapshot": m.id, "updated_at": m.created,
+                    "snapshot": m.id, "updated_at": m.created, "with": along,
                 })),
+                // It was updated and cannot go back: a short code, and the apps in the way.
+                "rollback_blocked": no_way,
             },
             "update": update,
             "newer_unverified": null, // legacy
@@ -616,9 +631,11 @@ mod tests {
         let to = &r["installed"]["rollback_to"];
         assert_eq!((&r["installed"]["rollback"], &to["version"], &to["label"]), (&json!(true), &json!("27.11.0.26"), &json!("27.11")));
         assert!(to["snapshot"].is_string() && to["updated_at"].is_string(), "{to}");
+        assert_eq!((&to["with"], &r["installed"]["rollback_blocked"]), (&json!([]), &Value::Null));
         assert_eq!((&r["notes"], &r["update"]["went_back"]), (&json!([]), &json!(false)));
         let r = photoshop_row("no-way-back", "27.11.1.21", "{}", None);
         assert_eq!((&r["installed"]["rollback"], &r["installed"]["rollback_to"]), (&json!(false), &Value::Null));
+        assert_eq!(r["installed"]["rollback_blocked"], Value::Null, "never updated here: nothing to say");
         // After going back, that build is still the update, marked; a newer one is not.
         let r = photoshop_row_in("went-back", "27.11.1.21", "{}", None, Some("27.11.2.48"));
         assert_eq!((&r["update"]["to"], &r["update"]["went_back"]), (&json!("27.11.2.48"), &json!(true)));

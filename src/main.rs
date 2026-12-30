@@ -175,6 +175,10 @@ enum Cmd {
         /// A specific snapshot (see `mudhut snapshots`).
         #[arg(long)]
         snapshot: Option<String>,
+        /// Also put back every app updated after it, newest first: all apps in a prefix share one
+        /// install record. `mudhut update --all` updates those again.
+        #[arg(long)]
+        with_later: bool,
     },
     /// List the rollback copies kept in a prefix; --prune removes them.
     Snapshots {
@@ -183,7 +187,7 @@ enum Cmd {
         /// Remove kept copies (an update cut off half-way keeps its copy regardless).
         #[arg(long)]
         prune: bool,
-        /// With --prune: keep this many newest copies per app.
+        /// With --prune: keep this many newest copies per app and yearly version.
         #[arg(long, default_value_t = 0)]
         keep: usize,
     },
@@ -466,7 +470,7 @@ fn main() -> ExitCode {
             &em,
             update::UpdateOpts { prefix, apps, all, to, no_snapshot, dry_run, keep_download, sources: source },
         ),
-        Cmd::Rollback { prefix, app, snapshot } => update::cmd_rollback(&em, &prefix, app.as_deref(), snapshot.as_deref()),
+        Cmd::Rollback { prefix, app, snapshot, with_later } => update::cmd_rollback(&em, &prefix, app.as_deref(), snapshot.as_deref(), with_later),
         Cmd::Snapshots { prefix, prune, keep } => update::cmd_snapshots(&em, &prefix, prune, keep),
         Cmd::CheckUpdates { prefix, all_prefixes, app, max_age, refresh, offline, cached } => {
             updates::cmd_check_updates(&em, updates::CheckOpts { prefixes: prefix, all_prefixes, apps: app, max_age, refresh, offline, cached })

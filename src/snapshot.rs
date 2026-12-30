@@ -27,8 +27,9 @@
 //!
 //! Rollback order: a snapshot can be put back only while no later update of the same prefix is
 //! still in place (newest first), because `caps\`, `Installers\` and the registry are shared by
-//! every app in the prefix.
+//! every app in the prefix. `rollback --with-later` puts the later ones back first ([`Copies::plan`]).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -498,6 +499,13 @@ pub fn size_of(path: &Path) -> u64 {
     }
 }
 
+/// Files (links too, as `copy_any` counts them) and their bytes.
+fn count(path: &Path) -> (u64, u64) {
+    walkdir::WalkDir::new(path).follow_links(false).into_iter().flatten().filter(|e| !e.file_type().is_dir()).fold((0, 0), |(n, b), e| {
+        (n + 1, b + if e.file_type().is_file() { e.metadata().map(|m| m.len()).unwrap_or(0) } else { 0 })
+    })
+}
+
 pub fn free_bytes(path: &Path) -> Option<u64> {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -955,23 +963,146 @@ pub fn pick(prefix: &Path, app: Option<&str>, id: Option<&str>) -> Option<(PathB
     })
 }
 
-/// The copy `mudhut rollback` would put back over the installed `version` of `app` now (yearly versions
-/// each have their own), or None when it would refuse. Reads the copies' records and Adobe's, no folder.
-pub fn way_back(prefix: &Path, app: &str, sap: &str, version: &str) -> Option<Meta> {
-    let major = Some(crate::version::major(version));
-    let of = |v: &Option<String>| v.as_deref().map(crate::version::major);
-    let (dir, m) = list(prefix).into_iter().rev().find(|(_, m)| {
-        m.app == app && m.sap == sap && m.from.is_some() && (of(&m.from) == major || of(&m.to) == major) && (m.state == "committed" || m.state == "rollback-failed")
-    })?;
-    // A finished update's copy is the way back only from the build that update installed.
-    if m.state == "committed" && !m.to.as_deref().is_some_and(|to| crate::version::eq(to, version)) {
-        return None;
+/// Why a version cannot be put back: a short code for `check-updates`, the apps it is about, and the
+/// sentence for the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoWay {
+    /// "rollback-changed" (another app was installed or removed since) | "between-copies" (another app
+    /// was updated since without a copy that is still kept) | "copy-missing" | "copy-damaged" | "snapshot-linked".
+    pub code: &'static str,
+    pub apps: Vec<String>,
+    pub message: String,
+}
+
+impl NoWay {
+    fn new(code: &'static str, app: &str, message: String) -> Self {
+        NoWay { code, apps: vec![app.to_string()], message }
     }
-    let kept = m.entries.iter().filter(|e| is_program_tree(e) && e.existed).all(|e| {
-        let at = dir.join("files").join(stored(&e.rel));
-        !at.is_symlink() && (at.is_dir() || m.state == "rollback-failed")
-    });
-    (kept && check_order(prefix, &m).is_ok() && check_unchanged(prefix, &dir, &m).is_ok()).then_some(m)
+    pub fn failure(&self) -> crate::failure::Failure {
+        crate::failure::Failure::new(self.code, crate::failure::EX_FAIL, format!("{} Nothing was changed.", self.message))
+            .with("apps", serde_json::json!(self.apps))
+            .with("prefix_changed", false)
+    }
+}
+
+/// A copy to put back, with its folder.
+pub type Step = (PathBuf, Meta);
+
+/// The copies of a prefix and the records in them, each record read at most once.
+pub struct Copies {
+    prefix: PathBuf,
+    steps: Vec<Step>,
+    now: Option<Db>,
+    before: RefCell<BTreeMap<String, Option<Db>>>,
+}
+
+impl Copies {
+    pub fn read(prefix: &Path) -> Self {
+        let now = Db::read(prefix).ok().flatten();
+        Copies { prefix: prefix.into(), steps: list(prefix), now, before: RefCell::default() }
+    }
+
+    /// What `mudhut rollback --with-later` puts back so that `version` of `app` (one yearly version of
+    /// it) goes back to the one before: every later update first, newest first, then its own. Reads
+    /// only records, no app folder. None: no update of this install to `version` is kept.
+    pub fn way_back(&self, app: &str, sap: &str, version: &str) -> Option<Result<Vec<Step>, NoWay>> {
+        let major = Some(crate::version::major(version));
+        let of = |v: &Option<String>| v.as_deref().map(crate::version::major);
+        let (_, m) = self.steps.iter().rev().find(|(_, m)| {
+            m.app == app && m.sap == sap && m.from.is_some() && (of(&m.from) == major || of(&m.to) == major) && (m.state == "committed" || m.state == "rollback-failed")
+        })?;
+        // A finished update's copy is the way back only from the build that update installed.
+        if m.state == "committed" && !m.to.as_deref().is_some_and(|to| crate::version::eq(to, version)) {
+            return None;
+        }
+        Some(self.plan(m))
+    }
+
+    /// Every step from now back to before `target`, newest first, each checked against what the steps
+    /// before it leave behind. Nothing is changed.
+    pub fn plan(&self, target: &Meta) -> Result<Vec<Step>, NoWay> {
+        let at = self.steps.iter().position(|(_, m)| m.id == target.id).unwrap_or(0);
+        let steps: Vec<Step> = self.steps[at..].iter().filter(|(_, m)| m.state == "committed" || m.unfinished()).rev().cloned().collect();
+        let mut now = self.now.clone();
+        for (dir, m) in &steps {
+            let name = app_name(&m.app);
+            let gone = || NoWay::new("copy-missing", name, format!("The copy of the earlier version of {name} is no longer complete."));
+            for e in m.entries.iter().filter(|e| e.existed && e.kind == "tree") {
+                let kept = dir.join("files").join(stored(&e.rel));
+                if is_program_tree(e) && kept.is_symlink() {
+                    return Err(NoWay::new("snapshot-linked", name, format!("The folder of {name} was a link when its copy was made, so the copy holds no app.")));
+                }
+                // A restore that stopped has moved some back already.
+                if m.state != "rollback-failed" && fs::symlink_metadata(&kept).is_err() {
+                    return Err(gone());
+                }
+            }
+            let recorded = m.entries.iter().any(|e| is_record(e) && e.rel.to_ascii_lowercase().ends_with("/caps"));
+            let before = if recorded { self.before(dir, m) } else { now.clone() };
+            if recorded && before.is_none() && now.is_some() {
+                return Err(gone());
+            }
+            if let (Some(b), Some(n)) = (&before, &now) {
+                let mut changes = changes(b, n, m);
+                if m.state == "committed" && !n.products.iter().any(|p| is_own(m, p)) {
+                    changes.push(Change { name: crate::catalog::find(&m.app).map_or("The app", |a| a.name), label: m.to.as_deref().map(crate::version::label).unwrap_or_default(), what: "{} was removed", updated: false });
+                }
+                if !changes.is_empty() {
+                    let mut apps: Vec<String> = changes.iter().map(|c| c.name.to_string()).collect();
+                    apps.dedup();
+                    let said: Vec<String> = changes.iter().map(Change::said).collect();
+                    let code = if changes.iter().all(|c| c.updated) { "between-copies" } else { "rollback-changed" };
+                    return Err(NoWay { code, apps, message: format!(
+                        "{} after the update of {name}, and no copy covers that. All Adobe apps in a prefix share one install record, so putting the earlier {name} back would damage it.",
+                        crate::busy::name_list(&said)) });
+                }
+            }
+            now = before;
+        }
+        Ok(steps)
+    }
+
+    /// Adobe's record as the step leaves it: in the copy, or in the prefix once it was moved back.
+    fn before(&self, dir: &Path, m: &Meta) -> Option<Db> {
+        self.before.borrow_mut().entry(m.id.clone()).or_insert_with(|| {
+            let caps = m.entries.iter().find(|e| is_record(e) && e.rel.to_ascii_lowercase().ends_with("/caps"))?;
+            let db = dir.join("files").join(stored(&caps.rel)).join("hdpim.db");
+            if db.is_file() {
+                return crate::hdpimdb::read_file(&db).ok();
+            }
+            if !caps.existed {
+                return Some(Db { products: vec![] });
+            }
+            (m.state == "rollback-failed").then(|| Db::read(&self.prefix).ok().flatten()).flatten()
+        }).clone()
+    }
+}
+
+fn app_name(id: &str) -> &str {
+    crate::catalog::find(id).map(|a| a.name).unwrap_or(id)
+}
+
+/// Before the first step: every copy still holds what was put into it, and there is room to write.
+/// (`plan` only looks whether the folders are there; this counts their files.)
+pub fn check_copies(prefix: &Path, steps: &[Step]) -> Result<()> {
+    for (dir, m) in steps.iter().filter(|(_, m)| m.state != "rollback-failed") {
+        let name = app_name(&m.app);
+        for e in m.entries.iter().filter(|e| e.existed && e.kind != "prefs") {
+            let (files, bytes) = count(&dir.join("files").join(stored(&e.rel)));
+            if (files, bytes) != (e.files, e.bytes) {
+                bail!(NoWay::new("copy-damaged", name, format!("The copy of the earlier version of {name} is not as it was made ({}: {files} files, {bytes} bytes; it had {}, {}).", e.rel, e.files, e.bytes)).failure());
+            }
+        }
+    }
+    // The folders are renamed; only the registry files are written.
+    let hives: u64 = HIVES.iter().map(|h| size_of(&prefix.join(h))).sum();
+    let (need, free) = (2 * hives + (64 << 20), free_bytes(prefix).unwrap_or(u64::MAX));
+    if free < need {
+        bail!(crate::failure::Failure::new("disk-space", crate::failure::EX_DISK, format!(
+            "There is not enough free disk space to go back ({} MB needed, {} MB free). Nothing was changed.", need >> 20, free >> 20))
+            .with("prefix_changed", false));
+    }
+    Ok(())
 }
 
 /// Whether a record of Adobe's is the install `meta` belongs to (yearly versions sit side by side).
@@ -1026,6 +1157,28 @@ fn other_record(prefix: &Path, dir: &Path, meta: &Meta) -> Option<Db> {
 /// (or bring back one of an app that is gone). Empty when nothing did, or it cannot be told.
 pub fn changed_since(prefix: &Path, dir: &Path, meta: &Meta) -> Vec<String> {
     let (Some(then), Ok(Some(now))) = (other_record(prefix, dir, meta), Db::read(prefix)) else { return vec![] };
+    changes(&then, &now, meta).iter().map(Change::said).collect()
+}
+
+struct Change {
+    name: &'static str,
+    label: String,
+    what: &'static str,
+    /// Updated (not installed or removed).
+    updated: bool,
+}
+
+impl Change {
+    fn said(&self) -> String {
+        match self.what {
+            "again" => format!("{} was changed again, to {},", self.name, self.label),
+            w => format!("{} {}", self.name, w.replace("{}", &self.label)),
+        }
+    }
+}
+
+/// How the Adobe apps in the record `now` differ from the record `then`, made before the update `meta`.
+fn changes(then: &Db, now: &Db, meta: &Meta) -> Vec<Change> {
     let apps = crate::catalog::apps();
     let rows = |db: &Db| -> BTreeMap<(&'static str, String), (String, bool)> {
         db.products
@@ -1037,25 +1190,25 @@ pub fn changed_since(prefix: &Path, dir: &Path, meta: &Meta) -> Vec<String> {
             })
             .collect()
     };
-    let (then, now) = (rows(&then), rows(&now));
+    let (then, now) = (rows(then), rows(now));
     let mut out = Vec::new();
+    let mut add = |name, build: &str, what, updated| out.push(Change { name, label: crate::version::label(build), what, updated });
     for ((name, base), (build, own)) in &now {
-        let label = crate::version::label(build);
         if *own {
             if meta.state == "committed" && meta.to.as_deref().is_some_and(|t| !crate::version::eq(t, build)) {
-                out.push(format!("{name} was changed again, to {label},"));
+                add(*name, build, "again", true);
             }
             continue;
         }
-        match then.get(&(name, base.clone())) {
-            None => out.push(format!("{name} {label} was installed")),
-            Some((b, _)) if !crate::version::eq(b, build) => out.push(format!("{name} was updated to {label}")),
+        match then.get(&(*name, base.clone())) {
+            None => add(*name, build, "{} was installed", false),
+            Some((b, _)) if !crate::version::eq(b, build) => add(*name, build, "was updated to {}", true),
             Some(_) => {}
         }
     }
     for ((name, base), (build, own)) in &then {
-        if !own && !now.contains_key(&(name, base.clone())) {
-            out.push(format!("{name} {} was removed", crate::version::label(build)));
+        if !own && !now.contains_key(&(*name, base.clone())) {
+            add(*name, build, "{} was removed", false);
         }
     }
     out
@@ -1139,20 +1292,21 @@ pub fn check_order(prefix: &Path, meta: &Meta) -> Result<()> {
 }
 
 /// Delete snapshots: of `app`'s older committed ones (after a successful update), or all
-/// committed/rolled-back ones beyond the newest `keep` per app (`snapshots --prune`). An
+/// committed/rolled-back ones beyond the newest `keep` per app and yearly version (`snapshots --prune`). An
 /// unfinished one (its update was cut off, or putting it back failed) is never pruned, except by a
 /// later update of the same yearly version that finished (`except`). Returns what was removed.
 pub fn prune(prefix: &Path, app: Option<&str>, keep: usize, except: Option<&str>) -> Vec<String> {
     let mut removed = Vec::new();
     let all = list(prefix);
-    let mut apps: Vec<String> = all.iter().map(|(_, m)| m.app.clone()).collect();
-    apps.sort();
-    apps.dedup();
     let done = all.iter().map(|(_, m)| m).find(|m| Some(m.id.as_str()) == except && !m.unfinished());
     let major = |m: &Meta| m.to.as_deref().map(crate::version::major);
+    // Yearly versions sit side by side, and each has its own way back.
+    let installs: BTreeSet<(String, String, Option<u64>)> = all.iter().map(|(_, m)| (m.app.clone(), m.sap.clone(), major(m).map(|v| v as u64))).collect();
     let outdated = |m: &Meta| done.is_some_and(|d| d.sap == m.sap && major(d) == major(m) && d.created_secs > m.created_secs);
-    for a in apps.iter().filter(|a| app.map(|x| x == a.as_str()).unwrap_or(true)) {
-        let mine: Vec<&(PathBuf, Meta)> = all.iter().filter(|(_, m)| &m.app == a && (!m.unfinished() || outdated(m)) && m.state != "creating").collect();
+    // After an update (`except`) only the copies of that very install are gone through.
+    let of_done = |i: &(String, String, Option<u64>)| done.is_none_or(|d| d.sap == i.1 && major(d).map(|v| v as u64) == i.2);
+    for i in installs.iter().filter(|i| app.is_none_or(|x| x == i.0) && of_done(i)) {
+        let mine: Vec<&(PathBuf, Meta)> = all.iter().filter(|(_, m)| m.app == i.0 && m.sap == i.1 && major(m).map(|v| v as u64) == i.2 && (!m.unfinished() || outdated(m)) && m.state != "creating").collect();
         let n = mine.len();
         for (d, m) in mine.into_iter().take(n.saturating_sub(keep)) {
             if Some(m.id.as_str()) == except {
@@ -1406,25 +1560,43 @@ mod tests {
             commit(&p, &d, &mut m).unwrap();
             m.id
         };
-        let back = |v: &str| way_back(&p, "premiere", "PPRO", v).map(|m| m.id);
+        let back = |v: &str| Copies::read(&p).way_back("premiere", "PPRO", v).map(|r| r.map(|s| s.into_iter().map(|(_, m)| m.id).collect::<Vec<_>>()).map_err(|n| (n.code, n.apps)));
         record(&[("PPRO", "26.0", "26.5.1.2"), ("PPRO", "27.0", "27.0.0.40")]);
         let y26 = update("2026", "26.5.1.2", "26.5.2.5");
         record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.0.40")]);
-        assert_eq!((back("26.5.2.5"), back("27.0.0.40")), (Some(y26.clone()), None), "2027 was not updated");
+        assert_eq!((back("26.5.2.5"), back("27.0.0.40")), (Some(Ok(vec![y26.clone()])), None), "2027 was not updated");
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let y27 = update("2027", "27.0.0.40", "27.0.1.4");
         record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.1.4")]);
-        // Newest first: 2026 has its way back again once 2027 went back.
-        assert_eq!((back("26.5.2.5"), back("27.0.1.4")), (None, Some(y27.clone())));
+        // 2027 was updated later: for 2026 to go back it goes back first, not the other way round.
+        assert_eq!((back("26.5.2.5"), back("27.0.1.4")), (Some(Ok(vec![y27.clone(), y26.clone()])), Some(Ok(vec![y27.clone()]))));
         assert_eq!(back("27.0.2.9"), None, "not the build that update installed");
         // Another app installed since: `mudhut rollback` refuses, so there is no way back.
         record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.1.4"), ("AEFT", "26.0", "26.5.0.89")]);
-        assert_eq!(back("27.0.1.4"), None);
+        assert_eq!(back("27.0.1.4"), Some(Err(("rollback-changed", vec!["After Effects".into()]))));
+        // Updated since without a copy.
+        record(&[("PPRO", "26.0", "26.5.4.3"), ("PPRO", "27.0", "27.0.1.4")]);
+        assert_eq!(back("27.0.1.4"), Some(Err(("between-copies", vec!["Premiere Pro".into()]))));
+        // The later one was removed.
+        record(&[("PPRO", "26.0", "26.5.2.5")]);
+        assert!(matches!(back("26.5.2.5"), Some(Err(("rollback-changed", _)))), "{:?}", back("26.5.2.5"));
         record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.1.4")]);
-        assert_eq!(back("27.0.1.4"), Some(y27.clone()));
+        assert_eq!(back("27.0.1.4"), Some(Ok(vec![y27.clone()])));
+        // A copy with fewer files than were put into it is only found by counting.
+        let steps = Copies::read(&p).way_back("premiere", "PPRO", "26.5.2.5").unwrap().unwrap();
+        check_copies(&p, &steps).unwrap();
+        fs::remove_file(root(&p).join(&y27).join("files").join(stored(rel("2027"))).join("Adobe Premiere Pro.exe")).unwrap();
+        let e = check_copies(&p, &steps).unwrap_err();
+        assert_eq!(crate::failure::find(&e).unwrap().code, "copy-damaged", "{e:#}");
         // The kept folder is gone.
         fs::remove_dir_all(root(&p).join(&y27).join("files")).unwrap();
-        assert_eq!(back("27.0.1.4"), None);
+        assert_eq!(back("27.0.1.4"), Some(Err(("copy-missing", vec!["Premiere Pro".into()]))));
+        assert_eq!(back("26.5.2.5"), Some(Err(("copy-missing", vec!["Premiere Pro".into()]))), "in the middle: nothing is started");
+        // The next update of 2026 does not take the copy of 2027 away.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let again = update("2026", "26.5.2.5", "26.5.4.3");
+        assert_eq!(prune(&p, Some("premiere"), 1, Some(&again)), [y26]);
+        assert!(root(&p).join(&y27).is_dir());
         let _ = fs::remove_dir_all(&p);
     }
 
