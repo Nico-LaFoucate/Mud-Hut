@@ -195,7 +195,7 @@ pub fn cmd_remove(em: &Emitter, app: &str, prefix: &Path, version: Option<&str>,
         .dir
         .as_deref()
         .and_then(|d| crate::hdpimdb::win_to_prefix(prefix, d))
-        .filter(|p| p.exists())
+        .filter(|p| p.exists() && !drop_our_leftovers(p))
         .map(|p| p.display().to_string());
     em.progress("provision", 80, "neutron prefix provision");
     let provisioned = crate::install::provision_quiet(prefix, crate::update::stamped_wine(prefix).as_deref()).is_ok();
@@ -216,9 +216,36 @@ pub fn cmd_remove(em: &Emitter, app: &str, prefix: &Path, version: Option<&str>,
     Ok(())
 }
 
+/// Deletes the app folder when all that is left in it is what Neutron put or wrote there (Premiere Pro's
+/// `dxvk.conf`, vkd3d-proton's shader cache). True when it is gone.
+fn drop_our_leftovers(dir: &Path) -> bool {
+    let ours = |n: &str| n == "dxvk.conf" || n.starts_with("vkd3d-proton.cache");
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    let files: Vec<_> = rd.flatten().collect();
+    if dir.is_symlink() || !files.iter().all(|f| f.file_type().is_ok_and(|t| t.is_file()) && ours(&f.file_name().to_string_lossy())) {
+        return false;
+    }
+    files.iter().for_each(|f| drop(std::fs::remove_file(f.path())));
+    std::fs::remove_dir(dir).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_with_only_our_files_goes_and_one_with_the_users_stays() {
+        let dir = std::env::temp_dir().join(format!("mudhut-left-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Plug-Ins")).unwrap();
+        std::fs::write(dir.join("dxvk.conf"), "").unwrap();
+        std::fs::write(dir.join("vkd3d-proton.cache.write"), "").unwrap();
+        assert!(!drop_our_leftovers(&dir));
+        assert!(dir.join("dxvk.conf").is_file(), "nothing goes when the folder stays");
+        std::fs::remove_dir(dir.join("Plug-Ins")).unwrap();
+        assert!(drop_our_leftovers(&dir));
+        assert!(!dir.exists());
+    }
+
     use std::collections::BTreeMap;
 
     fn product(codex: &str, build: &str, year: &str) -> crate::hdpimdb::Product {

@@ -1117,13 +1117,23 @@ fn app_gone(prefix: &Path, meta: &Meta) -> bool {
     meta.state == "committed" && matches!(Db::read(prefix), Ok(Some(db)) if !db.products.iter().any(|p| is_own(meta, p)))
 }
 
-/// Adobe's uninstaller removed `product`: its copies are never put back again.
+/// Adobe's uninstaller removed `product`: its copies are never put back again. Those of finished updates
+/// are deleted: such a copy is as big as the app (13 GB for Premiere Pro), so removing the app would
+/// free nothing. One of an update that was cut off stays, marked: it may hold files the prefix lacks.
 pub fn retire(prefix: &Path, product: &Product) {
     for (dir, mut m) in list(prefix) {
         if is_own(&m, product) && (m.state == "committed" || m.unfinished()) {
+            let finished = m.state == "committed";
             m.state = "app-removed".into();
-            let _ = write_meta(&dir, &m);
+            if write_meta(&dir, &m).is_ok() && finished {
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
+    }
+    if let (Some(app), Some(build)) = (crate::catalog::apps().into_iter().find(|a| a.sap == product.sap), product.build()) {
+        let mut st = crate::state::read_state(prefix);
+        st.app_removed(app.id, &product.sap, build);
+        let _ = crate::state::write_state(prefix, &st);
     }
 }
 
@@ -1600,6 +1610,70 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
     }
 
+    /// Premiere Pro 2026 and 2027, then After Effects were updated; one of them is removed.
+    #[test]
+    fn removing_an_updated_app_says_what_can_still_go_back() {
+        let old = [("PPRO", "26.0", "26.5.1.2"), ("PPRO", "27.0", "27.0.0.40"), ("AEFT", "27.0", "27.0.0.10")];
+        let new = [("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.1.4"), ("AEFT", "27.0", "27.0.1.2")];
+        for gone in [2, 1] {
+            let p = std::env::temp_dir().join(format!("mudhut-removed-{gone}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            let write = |rows: &[(&str, &str, &str)]| {
+                let _ = fs::remove_file(p.join(crate::hdpimdb::DB_REL));
+                record(&p, rows);
+            };
+            let (mut now, mut dirs) = (old, vec![]);
+            write(&now);
+            for i in 0..3 {
+                let app = if i == 2 { "aftereffects" } else { "premiere" };
+                let rel = format!("drive_c/Program Files/Adobe/{app} {i}");
+                fs::create_dir_all(p.join(&rel)).unwrap();
+                fs::write(p.join(&rel).join("app.exe"), "x").unwrap();
+                let id = format!("copy{i}");
+                let d = root(&p).join(&id);
+                let mut m = create_in(&p, &d, id, 1000 + i as u64, app, old[i].0, Some(old[i].2), Some(new[i].2), scope(&p, &rel, None, &[])).unwrap();
+                now[i] = new[i];
+                write(&now);
+                commit(&p, &d, &mut m).unwrap();
+                dirs.push(d);
+            }
+            let back = |i: usize| {
+                let app = if i == 2 { "aftereffects" } else { "premiere" };
+                Copies::read(&p).way_back(app, new[i].0, new[i].2).map(|r| r.map(|s| s.into_iter().map(|(_, m)| m.id).collect::<Vec<_>>()).map_err(|n| (n.code, n.apps)))
+            };
+            assert_eq!(back(0), Some(Ok(vec!["copy2".into(), "copy1".into(), "copy0".into()])));
+            let mut st = crate::state::State::default();
+            st.history = (0..3).map(|i| crate::state::LastUpdate { app: if i == 2 { "aftereffects" } else { "premiere" }.into(), state: "updated".into(), from: Some(old[i].2.into()), to: Some(new[i].2.into()), ..Default::default() }).collect();
+            st.add_went_back("premiere", "PPRO", "27.0.1.4");
+            crate::state::write_state(&p, &st).unwrap();
+
+            let db = Db::read(&p).unwrap().unwrap();
+            let left: Vec<_> = (0..3).filter(|i| *i != gone).map(|i| new[i]).collect();
+            write(&left);
+            retire(&p, db.product(new[gone].0, new[gone].1).unwrap());
+            assert_eq!((0..3).map(|i| dirs[i].is_dir()).collect::<Vec<_>>(), (0..3).map(|i| i != gone).collect::<Vec<_>>(), "the other yearly version keeps its copy");
+            let name = if gone == 2 { "After Effects" } else { "Premiere Pro" };
+            for i in (0..3).filter(|i| *i != gone) {
+                // Every copy that is left was made while the app was there: it holds the record of it.
+                assert_eq!(back(i), Some(Err(("rollback-changed", vec![name.into()]))), "{gone} removed, {i}");
+            }
+            assert_eq!(back(gone), None);
+            let st = crate::state::read_state(&p);
+            assert_eq!(st.went_back.is_empty(), gone == 1);
+            // Installed again in that very build: nobody updated that one.
+            assert!(!st.updated_to(if gone == 2 { "aftereffects" } else { "premiere" }, new[gone].2) && st.updated_to("premiere", new[0].2));
+            // Updated after the removal: that app can go back.
+            let d = root(&p).join("copy9");
+            let mut m = create_in(&p, &d, "copy9".into(), 2000, "premiere", "PPRO", Some(new[0].2), Some("26.5.4.3"), scope(&p, "drive_c/Program Files/Adobe/premiere 0", None, &[])).unwrap();
+            let mut rows = left.clone();
+            rows[0].2 = "26.5.4.3";
+            write(&rows);
+            commit(&p, &d, &mut m).unwrap();
+            assert_eq!(Copies::read(&p).way_back("premiere", "PPRO", "26.5.4.3").map(|r| r.map(|s| s.len()).map_err(|n| n.code)), Some(Ok(1)));
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+
     #[test]
     fn an_app_folder_that_is_a_link_is_refused_not_half_kept() {
         let p = fixture();
@@ -1758,8 +1832,15 @@ mod tests {
         let db = Db::read(&p).unwrap().unwrap();
         retire(&p, db.product("PPRO", "26.0").unwrap());
         assert!(pick(&p, None, None).is_some(), "another app's copy");
+        assert!(dir.is_dir());
+        // Of an update that was cut off: marked, not deleted.
+        let cut = root(&p).join("cut-off");
+        fs::create_dir_all(&cut).unwrap();
+        write_meta(&cut, &Meta { id: "cut-off".into(), state: "rollback-failed".into(), ..meta.clone() }).unwrap();
         retire(&p, db.product("AUDT", "26.0").unwrap());
         assert!(pick(&p, None, None).is_none());
+        assert!(!dir.exists(), "it would keep the app's size on disk");
+        assert!(cut.is_dir());
         let _ = fs::remove_dir_all(&p);
     }
 

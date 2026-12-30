@@ -236,6 +236,11 @@ impl State {
         self.history.iter().rev().find(|h| h.app == app && [&h.from, &h.to].into_iter().flatten().any(|v| crate::version::eq(v, build)))
             .is_some_and(|h| h.state == "updated" && h.to.as_deref().is_some_and(|t| crate::version::eq(t, build)))
     }
+    /// `build` of `app` was removed: what happened to it before says nothing about one installed later.
+    pub fn app_removed(&mut self, app: &str, sap: &str, build: &str) {
+        self.went_back.retain(|w| !same_year(w, sap, build));
+        self.history.push(LastUpdate { ok: true, app: app.into(), state: "removed".into(), from: Some(build.into()), at: crate::clock::now(), ..Default::default() });
+    }
     /// The app was updated to `build` after all.
     pub fn forget_went_back(&mut self, sap: &str, build: &str) {
         self.went_back.retain(|w| !same_year(w, sap, build) || crate::version::cmp(build, &w.build).is_lt());

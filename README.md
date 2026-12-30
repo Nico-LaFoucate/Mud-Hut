@@ -187,7 +187,7 @@ must be closed first.
   updates those again. An app installed or removed since then stops the rollback. The newest copy per app
   and yearly version is kept. After a rollback, `mudhut update --all` leaves that build out until a
   newer one appears; `mudhut update <app>` installs it.
-  `--no-snapshot` skips the copy to save disk space.
+  `--no-snapshot` skips the copy to save disk space. `mudhut remove` deletes the app's copy with the app.
 - **Newest version.** Installs and updates take Adobe's newest build. Neutron publishes a signed list
   ([`ledger/verified.json`](ledger/verified.json)) of builds with a known problem and of the runtime a
   build needs: a build with a known problem is skipped, and asking for it by name gives the reason. If

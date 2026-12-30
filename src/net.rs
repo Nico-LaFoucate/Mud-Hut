@@ -204,6 +204,15 @@ pub fn failure_code(e: &anyhow::Error) -> &'static str {
     if transient(e) { "network" } else { "download-failed" }
 }
 
+/// An error as told to the user: rustls ends "the connection was closed" with a link to its own
+/// programmers' manual.
+pub fn told(e: &anyhow::Error) -> String {
+    let text = format!("{e:#}");
+    let Some(i) = text.find(": https://docs.rs/") else { return text };
+    let rest = &text[i + 2..];
+    format!("{}{}", &text[..i], &rest[rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len())..])
+}
+
 /// Run `f` until it succeeds, fails for good, or has had ATTEMPTS tries. `note` hears each retry.
 pub fn retry<T>(what: &str, mut note: impl FnMut(&str), mut f: impl FnMut() -> Result<T>) -> Result<T> {
     let mut wait = 2;
@@ -211,7 +220,7 @@ pub fn retry<T>(what: &str, mut note: impl FnMut(&str), mut f: impl FnMut() -> R
     loop {
         match f() {
             Err(e) if attempt < ATTEMPTS && transient(&e) => {
-                note(&format!("{what}: {e:#}; trying again in {wait} s ({attempt}/{ATTEMPTS})"));
+                note(&format!("{what}: {}; trying again in {wait} s ({attempt}/{ATTEMPTS})", told(&e)));
                 std::thread::sleep(Duration::from_secs(wait));
                 wait = (wait * 2).min(MAX_WAIT);
                 attempt += 1;
@@ -261,6 +270,13 @@ mod tests {
         assert_eq!(failure_code(&status(503)), "download-failed", "Adobe answered");
         assert_eq!(failure_code(&anyhow::anyhow!("segment 3 hash mismatch")), "download-failed");
         assert_eq!(failure_code(&io(ErrorKind::PermissionDenied.into())), "download-failed");
+    }
+
+    #[test]
+    fn a_closed_connection_is_told_without_the_programmers_manual() {
+        let e = anyhow::anyhow!("peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/x.html#unexpected-eof").context("reading from CDN");
+        assert_eq!(told(&e), "reading from CDN: peer closed connection without sending TLS close_notify");
+        assert_eq!(told(&anyhow::anyhow!("GET https://a.b/c: timed out")), "GET https://a.b/c: timed out");
     }
 
     fn env(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {

@@ -292,6 +292,12 @@ fn other_year_of_target(apps: &[InstalledApp], a: &InstalledApp, to: Option<&str
     year_of(a) != Some(target) && apps.iter().any(|x| x.id == a.id && year_of(x) == Some(target))
 }
 
+/// Whether an app that cannot be planned ends the run. Not beside other installed versions of it: a
+/// Premiere Pro 2025 copied from Windows must not keep the 2027 one from being updated.
+fn is_whole_job(wanted: usize, all: bool) -> bool {
+    wanted == 1 && !all
+}
+
 /// What planning an app came to.
 #[derive(Default)]
 struct Planned {
@@ -326,7 +332,11 @@ fn plan_from(
         return Err(Failure::new(
             "unknown-version",
             EX_FAIL,
-            format!("The installed {} could not be matched to a version Adobe offers, so it cannot be updated here.", app.name),
+            format!(
+                "The installed {}{} could not be matched to a version Adobe offers, so it cannot be updated here.",
+                app.name,
+                app.version.as_deref().map(|v| format!(" {}", crate::version::label(v))).unwrap_or_default()
+            ),
         )
         .with("prefix_changed", false)
         .into());
@@ -439,7 +449,7 @@ fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> 
         if crate::failure::find(&e).is_some() {
             return e;
         }
-        Failure::new("download-failed", EX_NET, format!("The download from Adobe failed ({e:#}). Nothing was changed; downloaded packages are kept for the next try."))
+        Failure::new("download-failed", EX_NET, format!("The download from Adobe failed ({}). Nothing was changed; downloaded packages are kept for the next try.", crate::net::told(&e)))
             .with("prefix_changed", false)
             .into()
     };
@@ -725,7 +735,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
                 }
             }
             Err(e) => {
-                if o.apps.len() == 1 && !o.all {
+                if is_whole_job(wanted.len(), o.all) {
                     em.set_app(None);
                     return Err(e);
                 }
@@ -982,7 +992,9 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     }
     // A Premiere Pro from before installs brought the English speech-to-text pack: say how to add it.
     let ids: Vec<String> = wanted.iter().filter(|_| ok).map(|a| a.id.clone()).collect();
-    let no_pack = crate::inventory::inventory(&prefix_s).map(|i| crate::speechpacks::without_pack(prefix, &i.apps, &ids)).unwrap_or_default();
+    let no_pack = crate::inventory::inventory(&prefix_s)
+        .map(|i| crate::speechpacks::without_pack(prefix, &of_this_run(i.apps, &wanted), &ids))
+        .unwrap_or_default();
     if !em.is_json() {
         for m in no_pack.iter().filter_map(|h| h["message"].as_str()) {
             outln!("{m}");
@@ -1003,6 +1015,11 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         std::process::exit(exit as i32);
     }
     Ok(())
+}
+
+/// The installs this run was about: `update premiere --to 27.0.1.7` says nothing about the 2026 one beside it.
+fn of_this_run(now: Vec<InstalledApp>, wanted: &[&InstalledApp]) -> Vec<InstalledApp> {
+    now.into_iter().filter(|a| wanted.iter().any(|w| w.id == a.id && w.dir == a.dir)).collect()
 }
 
 /// Record an app's outcome and announce it at once as its `app_result` event.
@@ -1271,6 +1288,27 @@ mod tests {
             codex: None, base: None, build_guid: None, managed_by: Managed::Hdpim, consistent: true,
             sources: Default::default(), packages: Default::default(), modules: vec![], language: None, notes: vec![],
         }
+    }
+
+    #[test]
+    fn the_result_is_about_the_versions_this_run_took() {
+        let (old, new) = (installed("premiere", 2026, "26.5.2.5"), installed("premiere", 2027, "27.0.0.88"));
+        let updated = installed("premiere", 2027, "27.0.1.7");
+        let left = of_this_run(vec![old.clone(), updated.clone()], &[&new]);
+        assert_eq!(left.iter().map(|a| a.version.as_deref().unwrap()).collect::<Vec<_>>(), ["27.0.1.7"]);
+        assert_eq!(of_this_run(vec![old.clone(), updated], &[&old, &new]).len(), 2);
+    }
+
+    #[test]
+    fn a_copy_adobe_does_not_know_does_not_stop_the_other_years() {
+        let mut old = installed("premiere", 2025, "25.3.0.84");
+        old.managed_by = Managed::AdoptNeeded;
+        let list = crate::verified::List::default();
+        let e = plan_from(vec![], &list, &old, None, None).err().expect("not matched");
+        assert!(format!("{e:#}").contains("The installed premiere 25.3 could not be matched"), "{e:#}");
+        assert!(is_whole_job(1, false), "the only one: its error is the answer");
+        assert!(!is_whole_job(3, false), "Premiere Pro 2026 and 2027 are updated all the same");
+        assert!(!is_whole_job(1, true));
     }
 
     #[test]
