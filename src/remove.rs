@@ -195,6 +195,7 @@ pub fn cmd_remove(em: &Emitter, app: &str, prefix: &Path, version: Option<&str>,
         .dir
         .as_deref()
         .and_then(|d| crate::hdpimdb::win_to_prefix(prefix, d))
+        .map(app_root)
         .filter(|p| p.exists() && !drop_our_leftovers(p))
         .map(|p| p.display().to_string());
     em.progress("provision", 80, "neutron prefix provision");
@@ -216,17 +217,22 @@ pub fn cmd_remove(em: &Emitter, app: &str, prefix: &Path, version: Option<&str>,
     Ok(())
 }
 
-/// Deletes the app folder when all that is left in it is what Neutron put or wrote there (Premiere Pro's
-/// `dxvk.conf`, vkd3d-proton's shader cache). True when it is gone.
+/// The app's own folder in `Program Files/Adobe`: Adobe's record names the folder of the program file,
+/// which for After Effects and Illustrator is further down.
+fn app_root(dir: std::path::PathBuf) -> std::path::PathBuf {
+    let named = |p: Option<&Path>, n: &str| p.and_then(Path::file_name).is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(n));
+    let root = dir.ancestors().find(|a| named(a.parent(), "Adobe") && named(a.parent().and_then(Path::parent), "Program Files"));
+    root.map(Path::to_path_buf).unwrap_or(dir)
+}
+
+/// Deletes the app folder when all that is left in it is empty folders and what Neutron put or wrote
+/// there (Premiere Pro's `dxvk.conf`, vkd3d-proton's shader cache). True when it is gone.
 fn drop_our_leftovers(dir: &Path) -> bool {
     let ours = |n: &str| n == "dxvk.conf" || n.starts_with("vkd3d-proton.cache");
-    let Ok(rd) = std::fs::read_dir(dir) else { return false };
-    let files: Vec<_> = rd.flatten().collect();
-    if dir.is_symlink() || !files.iter().all(|f| f.file_type().is_ok_and(|t| t.is_file()) && ours(&f.file_name().to_string_lossy())) {
-        return false;
-    }
-    files.iter().for_each(|f| drop(std::fs::remove_file(f.path())));
-    std::fs::remove_dir(dir).is_ok()
+    let only_ours = walkdir::WalkDir::new(dir).follow_links(false).into_iter().all(|e| {
+        e.is_ok_and(|e| e.file_type().is_dir() || (e.file_type().is_file() && ours(&e.file_name().to_string_lossy())))
+    });
+    !dir.is_symlink() && only_ours && std::fs::remove_dir_all(dir).is_ok()
 }
 
 #[cfg(test)]
@@ -235,15 +241,23 @@ mod tests {
 
     #[test]
     fn a_folder_with_only_our_files_goes_and_one_with_the_users_stays() {
-        let dir = std::env::temp_dir().join(format!("mudhut-left-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("Plug-Ins")).unwrap();
+        let top = std::env::temp_dir().join(format!("mudhut-left-{}", std::process::id()));
+        let dir = top.join("Program Files/Adobe/Adobe After Effects 2027");
+        std::fs::create_dir_all(dir.join("Support Files/Plug-ins")).unwrap();
+        // The folder Adobe's record names may be gone already.
+        assert_eq!(app_root(dir.join("Support Files")), dir);
+        assert_eq!(app_root(dir.clone()), dir);
+        assert_eq!(app_root(top.join("Apps/Premiere")), top.join("Apps/Premiere"), "installed somewhere else");
         std::fs::write(dir.join("dxvk.conf"), "").unwrap();
-        std::fs::write(dir.join("vkd3d-proton.cache.write"), "").unwrap();
+        std::fs::write(dir.join("Support Files/vkd3d-proton.cache.write"), "").unwrap();
+        let mine = dir.join("Support Files/Plug-ins/mine.aex");
+        std::fs::write(&mine, "x").unwrap();
         assert!(!drop_our_leftovers(&dir));
-        assert!(dir.join("dxvk.conf").is_file(), "nothing goes when the folder stays");
-        std::fs::remove_dir(dir.join("Plug-Ins")).unwrap();
+        assert!(dir.join("dxvk.conf").is_file() && mine.is_file(), "nothing goes when the folder stays");
+        std::fs::remove_file(&mine).unwrap();
         assert!(drop_our_leftovers(&dir));
-        assert!(!dir.exists());
+        assert!(!dir.exists() && top.join("Program Files/Adobe").is_dir());
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     use std::collections::BTreeMap;
