@@ -955,6 +955,25 @@ pub fn pick(prefix: &Path, app: Option<&str>, id: Option<&str>) -> Option<(PathB
     })
 }
 
+/// The copy `mudhut rollback` would put back over the installed `version` of `app` now (yearly versions
+/// each have their own), or None when it would refuse. Reads the copies' records and Adobe's, no folder.
+pub fn way_back(prefix: &Path, app: &str, sap: &str, version: &str) -> Option<Meta> {
+    let major = Some(crate::version::major(version));
+    let of = |v: &Option<String>| v.as_deref().map(crate::version::major);
+    let (dir, m) = list(prefix).into_iter().rev().find(|(_, m)| {
+        m.app == app && m.sap == sap && m.from.is_some() && (of(&m.from) == major || of(&m.to) == major) && (m.state == "committed" || m.state == "rollback-failed")
+    })?;
+    // A finished update's copy is the way back only from the build that update installed.
+    if m.state == "committed" && !m.to.as_deref().is_some_and(|to| crate::version::eq(to, version)) {
+        return None;
+    }
+    let kept = m.entries.iter().filter(|e| is_program_tree(e) && e.existed).all(|e| {
+        let at = dir.join("files").join(stored(&e.rel));
+        !at.is_symlink() && (at.is_dir() || m.state == "rollback-failed")
+    });
+    (kept && check_order(prefix, &m).is_ok() && check_unchanged(prefix, &dir, &m).is_ok()).then_some(m)
+}
+
 /// Whether a record of Adobe's is the install `meta` belongs to (yearly versions sit side by side).
 fn is_own(meta: &Meta, p: &Product) -> bool {
     let major = |v: &Option<String>| v.as_deref().map(crate::version::major);
@@ -1364,6 +1383,48 @@ mod tests {
         gone.sort();
         assert_eq!(gone, vec![meta.id.clone(), "no-record".to_string()]);
         assert!(good.is_dir() && root(&p).join("unreadable").is_dir() && !dir.exists());
+        let _ = fs::remove_dir_all(&p);
+    }
+
+    #[test]
+    fn the_way_back_is_the_one_of_that_yearly_version_and_only_while_it_works() {
+        let p = std::env::temp_dir().join(format!("mudhut-wayback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        let rel = |y: &str| format!("drive_c/Program Files/Adobe/Adobe Premiere Pro {y}");
+        let record = |rows: &[(&str, &str, &str)]| {
+            let metas: Vec<[(&str, &str); 2]> = rows.iter().map(|(_, base, b)| [("BaseVersion", *base), ("BuildVersion", *b)]).collect();
+            let rows: Vec<_> = rows.iter().zip(&metas).map(|((sap, _, b), m)| (*sap, *b, &m[..], &[][..])).collect();
+            let _ = fs::remove_file(p.join(crate::hdpimdb::DB_REL));
+            crate::hdpimdb::tests::make_db(&p.join(crate::hdpimdb::DB_REL), &rows);
+        };
+        for y in ["2026", "2027"] {
+            fs::create_dir_all(p.join(rel(y))).unwrap();
+            fs::write(p.join(rel(y)).join("Adobe Premiere Pro.exe"), y).unwrap();
+        }
+        let update = |y: &str, from: &str, to: &str| {
+            let (d, mut m) = create(&p, "premiere", "PPRO", Some(from), Some(to), scope(&p, &rel(y), None, &[])).unwrap();
+            commit(&p, &d, &mut m).unwrap();
+            m.id
+        };
+        let back = |v: &str| way_back(&p, "premiere", "PPRO", v).map(|m| m.id);
+        record(&[("PPRO", "26.0", "26.5.1.2"), ("PPRO", "27.0", "27.0.0.40")]);
+        let y26 = update("2026", "26.5.1.2", "26.5.2.5");
+        record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.0.40")]);
+        assert_eq!((back("26.5.2.5"), back("27.0.0.40")), (Some(y26.clone()), None), "2027 was not updated");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let y27 = update("2027", "27.0.0.40", "27.0.1.4");
+        record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.1.4")]);
+        // Newest first: 2026 has its way back again once 2027 went back.
+        assert_eq!((back("26.5.2.5"), back("27.0.1.4")), (None, Some(y27.clone())));
+        assert_eq!(back("27.0.2.9"), None, "not the build that update installed");
+        // Another app installed since: `mudhut rollback` refuses, so there is no way back.
+        record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.1.4"), ("AEFT", "26.0", "26.5.0.89")]);
+        assert_eq!(back("27.0.1.4"), None);
+        record(&[("PPRO", "26.0", "26.5.2.5"), ("PPRO", "27.0", "27.0.1.4")]);
+        assert_eq!(back("27.0.1.4"), Some(y27.clone()));
+        // The kept folder is gone.
+        fs::remove_dir_all(root(&p).join(&y27).join("files")).unwrap();
+        assert_eq!(back("27.0.1.4"), None);
         let _ = fs::remove_dir_all(&p);
     }
 

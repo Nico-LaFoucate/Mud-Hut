@@ -183,7 +183,8 @@ must be closed first.
   scripts and presets you added to the app's folder since the update stay; what cannot stay in
   place is kept in `<prefix>/.mudhut/kept`, and the command names the folder.
   Another Adobe app installed, removed or updated in the prefix since then stops the rollback, because all
-  of them share one install record.
+  of them share one install record. After a rollback, `mudhut update --all` leaves that build out until a
+  newer one appears; `mudhut update <app>` installs it.
   `--no-snapshot` skips the copy to save disk space.
 - **Newest version.** Installs and updates take Adobe's newest build. Neutron publishes a signed list
   ([`ledger/verified.json`](ledger/verified.json)) of builds with a known problem and of the runtime a

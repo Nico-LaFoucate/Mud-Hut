@@ -41,6 +41,7 @@ use crate::output::Emitter;
 use crate::snapshot::When;
 use crate::state;
 
+#[derive(Default)]
 pub struct UpdateOpts {
     pub prefix: String,
     pub apps: Vec<String>,
@@ -690,11 +691,17 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     }
     let mut outcomes: Vec<Outcome> = Vec::new();
     let mut jobs: Vec<Job> = Vec::new();
+    let mut left: Vec<Value> = Vec::new();
     let runtime = crate::updates::prefix_runtime(prefix);
     for a in &wanted {
         em.set_app(Some(&a.id));
         match plan_job(&ledger, &vl.list, a, o.to.as_deref(), runtime.as_deref()) {
             Ok(Planned { job: Some(mut j), skipped }) => match resolve_job(&ledger, &mut j) {
+                // The user went back from this build: only naming the app (or `--to`) brings it back.
+                Ok(()) if leaves_out(&o, &st, a, &j.target.product_version) => {
+                    em.note(&left_out(&a.id, &a.name, &j.target.product_version));
+                    left.push(json!({"app": a.id, "from": j.from, "to": j.target.product_version}));
+                }
                 Ok(()) => {
                     if let Some(why) = skipped {
                         em.note(&format!("{why} Taking {} instead.", crate::version::label(&j.target.product_version)));
@@ -740,7 +747,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
                        "modules": j.plan.as_ref().map(|p| p.modules.clone())})
             })
             .collect();
-        em.result(&json!({"ok": true, "dry_run": true, "prefix": prefix_s, "plan": planned,
+        em.result(&json!({"ok": true, "dry_run": true, "prefix": prefix_s, "plan": planned, "went_back": left,
                           "apps": outcomes.iter().map(|x| x.json()).collect::<Vec<_>>()}));
         return Ok(());
     }
@@ -861,6 +868,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         match applied {
             Ok(exe) => {
                 changed_any = true;
+                st.forget_went_back(&j.app.sap, &j.target.product_version);
                 let mut extra = serde_json::Map::new();
                 extra.insert("verified".into(), json!(true)); // legacy
                 extra.insert("exe".into(), json!(exe.display().to_string()));
@@ -985,6 +993,8 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         "prefix": prefix_s,
         "without_speech_pack": no_pack,
         "apps": outcomes.iter().map(|x| { let mut v = x.json(); v.as_object_mut().map(|m| m.remove("event")); v }).collect::<Vec<_>>(),
+        // Left out of `--all`: the user went back from that build.
+        "went_back": left,
         "provisioned": provisioned,
         "exit": exit,
     }));
@@ -999,6 +1009,15 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
 fn push(em: &Emitter, outcomes: &mut Vec<Outcome>, oc: Outcome) {
     em.event(&oc.json(), &oc.message);
     outcomes.push(oc);
+}
+
+/// `--all` does not bring back a build the user went back from; naming the app or `--to` does.
+fn leaves_out(o: &UpdateOpts, st: &state::State, a: &InstalledApp, build: &str) -> bool {
+    o.all && o.to.is_none() && !o.apps.contains(&a.id) && st.went_back_from(&a.sap, build)
+}
+
+fn left_out(id: &str, name: &str, build: &str) -> String {
+    format!("You went back from {name} {}, so it was left out. `mudhut update {id}` installs it.", crate::version::label(build))
 }
 
 fn fail_outcome(app: &str, from: Option<String>, to: Option<String>, e: &anyhow::Error) -> Outcome {
@@ -1108,6 +1127,9 @@ pub fn cmd_rollback(em: &Emitter, prefix_s: &str, app: Option<&str>, snapshot: O
         }
     }
     st.in_progress = None;
+    if let Some(to) = &meta.to {
+        st.add_went_back(&meta.app, &meta.sap, to);
+    }
     let lu = state::LastUpdate {
         ok,
         app: meta.app.clone(),
@@ -1191,6 +1213,20 @@ mod tests {
         // No install of the build's year: nothing is skipped, planning explains the build.
         assert!(!other_year_of_target(&apps, &y25, Some("27.0.0.40")));
         assert!(!other_year_of_target(&apps, &apps[2], Some("26.5.2.3")), "another app's year does not count");
+    }
+
+    #[test]
+    fn all_leaves_out_the_build_the_user_went_back_from() {
+        let mut st = state::State::default();
+        st.add_went_back("premiere", "PPRO", "27.0.1.4");
+        let a = InstalledApp { sap: "PPRO".into(), ..installed("premiere", 2027, "27.0.0.40") };
+        let opts = |all, apps: &[&str], to: Option<&str>| UpdateOpts { all, apps: apps.iter().map(|x| x.to_string()).collect(), to: to.map(Into::into), ..Default::default() };
+        assert!(leaves_out(&opts(true, &[], None), &st, &a, "27.0.1.4"));
+        assert!(!leaves_out(&opts(true, &[], None), &st, &a, "27.0.2.7"), "a newer build");
+        assert!(!leaves_out(&opts(false, &["premiere"], None), &st, &a, "27.0.1.4"), "the app is named");
+        assert!(!leaves_out(&opts(true, &[], Some("27.0.1.4")), &st, &a, "27.0.1.4"), "the build is named");
+        let other = InstalledApp { sap: "PPRO".into(), ..installed("premiere", 2026, "26.5.1.2") };
+        assert!(!leaves_out(&opts(true, &[], None), &st, &other, "26.5.2.5"), "the other yearly version");
     }
 
     fn temp_prefix(name: &str) -> PathBuf {

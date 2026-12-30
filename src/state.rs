@@ -195,6 +195,17 @@ pub struct LastUpdate {
     pub log: Option<String>,
 }
 
+/// The user put an app back from an update (`mudhut rollback`): `update --all` does not bring that
+/// build back on its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WentBack {
+    pub app: String,
+    pub sap: String,
+    /// The build the user went back from.
+    pub build: String,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -205,6 +216,29 @@ pub struct State {
     pub last_update: Option<LastUpdate>,
     #[serde(default)]
     pub history: Vec<LastUpdate>,
+    /// At most one per yearly version of an app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub went_back: Vec<WentBack>,
+}
+
+impl State {
+    /// The user went back from `build` of this yearly version, or from a newer one: only a build newer
+    /// than that is offered as if nothing had happened.
+    pub fn went_back_from(&self, sap: &str, build: &str) -> bool {
+        self.went_back.iter().any(|w| same_year(w, sap, build) && crate::version::cmp(build, &w.build).is_le())
+    }
+    pub fn add_went_back(&mut self, app: &str, sap: &str, build: &str) {
+        self.went_back.retain(|w| !same_year(w, sap, build));
+        self.went_back.push(WentBack { app: app.into(), sap: sap.into(), build: build.into(), at: crate::clock::now() });
+    }
+    /// The app was updated to `build` after all.
+    pub fn forget_went_back(&mut self, sap: &str, build: &str) {
+        self.went_back.retain(|w| !same_year(w, sap, build) || crate::version::cmp(build, &w.build).is_lt());
+    }
+}
+
+fn same_year(w: &WentBack, sap: &str, build: &str) -> bool {
+    w.sap == sap && crate::version::major(&w.build) == crate::version::major(build)
 }
 
 pub fn read_state(prefix: &Path) -> State {
@@ -258,6 +292,23 @@ pub fn report(prefix: &Path) -> (Option<InProgress>, Option<LastUpdate>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn going_back_holds_until_a_newer_build_and_per_year() {
+        let mut st = State::default();
+        st.add_went_back("premiere", "PPRO", "27.0.1.4");
+        st.add_went_back("premiere", "PPRO", "26.5.0.9");
+        assert!(st.went_back_from("PPRO", "27.0.1.4") && st.went_back_from("PPRO", "27.0.0.40"));
+        assert!(!st.went_back_from("PPRO", "27.0.2.1"), "a newer build is a normal update again");
+        assert!(!st.went_back_from("AME", "27.0.1.4"));
+        st.forget_went_back("PPRO", "27.0.0.41");
+        assert_eq!(st.went_back.len(), 2, "an older build does not end it");
+        st.forget_went_back("PPRO", "27.0.1.4");
+        assert_eq!(st.went_back.iter().map(|w| w.build.as_str()).collect::<Vec<_>>(), ["26.5.0.9"], "the other year keeps its own");
+        // A state file from before 0.3.17 has none, and none is written.
+        let old: State = serde_json::from_str(r#"{"schema":1,"history":[]}"#).unwrap();
+        assert!(old.went_back.is_empty() && !serde_json::to_string(&old).unwrap().contains("went_back"));
+    }
 
     #[test]
     fn a_dead_install_record_is_not_an_incomplete_update() {
