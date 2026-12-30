@@ -448,7 +448,7 @@ fn download_job(em: &Emitter, ledger: &crate::ledger::Ledger, job: &mut Job) -> 
         if crate::failure::find(&e).is_some() {
             return e;
         }
-        Failure::new("download-failed", EX_NET, format!("The download from Adobe failed ({e:#}). Nothing was changed; downloaded packages are kept for the next try."))
+        Failure::new("download-failed", EX_NET, format!("The download from Adobe failed ({}). Nothing was changed; downloaded packages are kept for the next try.", crate::net::told(&e)))
             .with("prefix_changed", false)
             .into()
     };

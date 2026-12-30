@@ -586,7 +586,7 @@ fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
             if crate::failure::find(&e).is_some() {
                 return e;
             }
-            Failure::new("download-failed", EX_NET, format!("The download from Adobe failed ({e:#}). Nothing was changed; the next try goes on where this one stopped."))
+            Failure::new("download-failed", EX_NET, format!("The download from Adobe failed ({}). Nothing was changed; the next try goes on where this one stopped.", crate::net::told(&e)))
                 .with("prefix_changed", false)
                 .into()
         })?;
@@ -949,8 +949,8 @@ impl Extra {
             crate::download::fetch_packages_of(em, ledger, &plan, &dir, before, before + plan.total_bytes)
         };
         if let Err(e) = run() {
-            em.note(&format!("the Speech to Text download failed; going on without it ({e:#})"));
-            self.leave_out(crate::net::failure_code(&e), &format!("its download failed ({e:#})"));
+            em.note(&format!("the Speech to Text download failed; going on without it ({})", crate::net::told(&e)));
+            self.leave_out(crate::net::failure_code(&e), &format!("its download failed ({})", crate::net::told(&e)));
         }
     }
 
