@@ -44,7 +44,7 @@ pub struct Build {
 
 /// The Adobe application manifest (JSON). Only the fields we use are declared;
 /// serde ignores the rest.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
     #[serde(rename = "Name", default)]
     pub name: String,
@@ -127,7 +127,7 @@ impl Manifest {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Packages {
     #[serde(rename = "Package", default)]
     pub package: Vec<Package>,
@@ -212,9 +212,11 @@ pub struct PlanOpts {
     pub major: Option<u64>,
     /// Include the speech-to-text language packs (default off, as in Creative Cloud).
     pub speech_packs: bool,
-    /// Single speech-to-text packs by language (`install --speech-pack pt`), as the user typed them;
-    /// `download::with_speech_packs` turns them into `with_modules` once the manifest is known.
+    /// Single speech-to-text packs by language (`install --speech-pack pt`), as the user typed them.
+    /// They are not part of the plan: `speechpacks::Extra` installs them once the app is in.
     pub speech_langs: Vec<String>,
+    /// `--no-speech-pack`: no English pack with Premiere Pro (only what `speech_langs` names).
+    pub no_speech_pack: bool,
     /// Modules asked for by id that are otherwise left out: a module Adobe installs only with the
     /// user's consent (`install --cinema-4d` = [`CINEMA_4D_MODULE`]).
     pub with_modules: Vec<String>,
@@ -533,7 +535,8 @@ pub fn plan(build: &Build, manifest: &Manifest, language: &str) -> DownloadPlan 
 /// and the modules Adobe installs only with the user's consent (unless asked for with
 /// `opts.speech_packs` / `opts.with_modules`, or the module is in `opts.keep_modules`).
 ///
-/// ⭐ Speech packs default OFF (operator decision, 2026-10-16): Creative Cloud does not install
+/// ⭐ Speech packs are not in this plan by default (operator decisions, 2026-10-16 and 2026-12-29:
+/// an install adds Premiere Pro's English one as a step of its own, `speechpacks::Extra`): Creative Cloud does not install
 /// them by default (a Windows-installed Premiere 26.3 has none of the 16), and planning every
 /// module made a default Premiere install about 14.5 GB larger, repeated by every update.
 ///
@@ -655,11 +658,14 @@ pub fn cmd_download(
     core_only: bool,
     only: Option<&str>,
     allow_unverified: bool,
+    no_speech_pack: bool,
 ) -> Result<()> {
     let ledger = Ledger::load(em)?;
     let build = resolve_build_version(em, &ledger, app_id, None, allow_unverified)?;
     let (manifest, raw) = fetch_manifest(em, &ledger, &build)?;
-    let mut plan = plan(&build, &manifest, language);
+    // What an install fetches: Premiere Pro comes with the English speech-to-text pack.
+    let with_modules = crate::speechpacks::default_pack(app_id, no_speech_pack, &crate::speechpacks::packs_in(&manifest)).map(|p| p.module).into_iter().collect();
+    let mut plan = plan_with(&build, &manifest, language, &PlanOpts { with_modules, ..Default::default() });
 
     if core_only {
         plan.packages.retain(|p| p.kind == "core");

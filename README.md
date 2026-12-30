@@ -66,19 +66,32 @@ mudhut install <app> --method download --prefix <dir> --version <major> [--remov
 ### Speech to Text needs a language pack
 
 Premiere Pro and Media Encoder transcribe speech with a language pack, one per spoken language, 16 in
-all. Installs leave them out (all of them are about 14.5 GB). On Windows, Creative Cloud downloads the
-missing one when Premiere asks for it; without Creative Cloud nobody answers, and Transcribe stays on
-empty cards ("Estimated: -"). Install the languages you need:
+all. On Windows, Creative Cloud downloads the missing one when Premiere asks for it; without Creative
+Cloud nobody answers, and Transcribe stays on empty cards ("Estimated: -"). So `mudhut install
+premiere` installs the English pack with Premiere Pro (about 0.9 GB). Media Encoder gets none unless
+you ask for one.
 
 ```sh
-mudhut speech-packs add en --prefix <dir>                                     # an installed app
-mudhut install premiere --method download --speech-pack en --prefix <dir>     # a new install
+mudhut install premiere --method download --prefix <dir>                                       # with English
+mudhut install premiere --method download --speech-pack pt --prefix <dir>                      # English and Portuguese
+mudhut install premiere --method download --no-speech-pack --speech-pack pt --prefix <dir>     # only Portuguese
+mudhut install premiere --method download --no-speech-pack --prefix <dir>                      # none
+mudhut speech-packs add pt --prefix <dir>                                                      # later, to an installed app
 ```
 
 A language is a code from `mudhut speech-packs --prefix <dir>`, its English name or a locale
 (`pt`, `portuguese`, `pt_BR`). Premiere Pro and Media Encoder each have their own packs, and so does
 each yearly version. The packs come from Adobe for exactly the build you have; Adobe's installer adds
-them once your Adobe apps are closed. Updates keep them. `--speech-packs` installs all 16.
+them once your Adobe apps are closed. `--speech-packs` installs all 16 (about 14.5 GB).
+
+If the pack cannot be downloaded or installed, or does not fit on the disk, Premiere Pro is installed
+without it, and Mud Hut says so and shows the command that adds it later. Updates keep the packs you
+have and never add one: `mudhut update` only tells you when Premiere Pro has none. Rolling back an
+update puts the earlier packs back (one you added after the update goes away with it), and
+`mudhut remove premiere` removes them.
+
+`--method offline` downloads nothing, so it installs the pack only when your package contains it.
+`mudhut download premiere` fetches the English pack too (`--no-speech-pack` leaves it out).
 
 After Effects installs leave out Cinema 4D (Adobe's "Cinema 4D by Maxon" add-on, about 1.8 GB),
 as Creative Cloud does unless you tick it; `--cinema-4d` adds it. Only the Cineware effect and

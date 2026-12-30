@@ -21,6 +21,10 @@
 //! preferences could not add a pack (error 182). Those folders are made again, empty, first.
 //!
 //! Updates keep the packs: they install exactly the modules in Adobe's record (`update_plan_opts`).
+//!
+//! ⭐ `mudhut install` of Premiere Pro brings the English pack (operator decision, 2026-12-29; not Media
+//! Encoder). It goes in with the same second request, after Adobe's record has the app ([`Extra`]):
+//! a pack that cannot be downloaded or installed costs a warning, never the app.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -459,6 +463,30 @@ fn cut_off(st: &crate::state::State) -> bool {
     st.in_progress.as_ref().and_then(|p| p.label.as_deref()).is_some_and(|l| l.starts_with(LABEL))
 }
 
+/// Adobe's installer adds the packs of `plan` (`plan_add`, staged in `products`) to `app`. The prefix is
+/// held and set up for the installer. After a failure no half pack is left on disk.
+fn run_add(em: &Emitter, cfg: &crate::hdpim::Config, prefix: &Path, app: &Installed, plan: &crate::feed::DownloadPlan, products: &Path) -> Result<()> {
+    if let Some(user) = crate::snapshot::prefix_user(prefix) {
+        for d in missing_profile_folders(prefix, app.product(), &user) {
+            std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+        }
+    }
+    let base = app.base();
+    let before = folders(prefix, app.cat.id, &base);
+    let roots = std::collections::BTreeMap::from([(plan.sap.clone(), products.to_path_buf())]);
+    let xml = crate::driver::write_driver_xml_roots(plan, products, &roots, &crate::driver::Request { delete_user_preferences: Some(false) })?;
+    let expect = crate::hdpim::Expect {
+        sap: plan.sap.clone(),
+        base: base.clone(),
+        build: Some(app.target.build.clone()),
+        without_module: None,
+        with_modules: plan.modules.clone(),
+    };
+    crate::hdpim::run_hdpim(em, cfg, prefix, crate::hdpim::Op::Install, &xml, products, &expect, &app.cat).map(|_| ()).inspect_err(|_| {
+        clean_up(&before, &folders(prefix, app.cat.id, &base), &modules_now(prefix, &plan.sap, &base));
+    })
+}
+
 fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
     let prefix = o.prefix.as_path();
     let pick = || -> Result<Installed> {
@@ -578,27 +606,9 @@ fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
     em.progress("prereqs", 5, "preparing the prefix for Adobe's installer");
     crate::hdpim::setup_prefix(em, &cfg, prefix)?;
     crate::hdpim::seed_runtime(em, &cfg, prefix)?;
-    if let Some(user) = crate::snapshot::prefix_user(prefix) {
-        for d in missing_profile_folders(prefix, app.product(), &user) {
-            std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
-        }
-    }
-
-    let base = app.base();
-    let before = folders(prefix, app.cat.id, &base);
-    let roots = std::collections::BTreeMap::from([(plan.sap.clone(), products.clone())]);
-    let xml = crate::driver::write_driver_xml_roots(&plan, &products, &roots, &crate::driver::Request { delete_user_preferences: Some(false) })?;
-    let expect = crate::hdpim::Expect {
-        sap: plan.sap.clone(),
-        base: base.clone(),
-        build: Some(app.target.build.clone()),
-        without_module: None,
-        with_modules: plan.modules.clone(),
-    };
     em.progress("install", 45, &format!("adding {} to {} (Adobe's installer)", names(&packs), app.label()));
-    if let Err(e) = crate::hdpim::run_hdpim(em, &cfg, prefix, crate::hdpim::Op::Install, &xml, &products, &expect, &app.cat) {
-        let now = modules_now(prefix, &plan.sap, &base);
-        clean_up(&before, &folders(prefix, app.cat.id, &base), &now);
+    if let Err(e) = run_add(em, &cfg, prefix, &app, &plan, &products) {
+        let now = modules_now(prefix, &plan.sap, &app.base());
         let added: Vec<String> = packs.iter().filter(|p| now.contains(&p.module)).map(|p| p.lang.clone()).collect();
         let what = if added.is_empty() {
             format!("Adobe's installer did not add {}. {} is as it was before.", names(&packs), app.name)
@@ -622,7 +632,7 @@ fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
     if !o.keep_download {
         in_use.remove(em, &[]);
     }
-    let on_disk = folders(prefix, app.cat.id, &base);
+    let on_disk = folders(prefix, app.cat.id, &app.base());
     let mut r = app.json();
     r["ok"] = json!(true);
     r["prefix"] = json!(prefix);
@@ -739,6 +749,286 @@ pub fn cmd(em: &Emitter, o: &Opts) -> Result<()> {
         return Err(unchanged("usage", format!("Name the language, e.g. `mudhut speech-packs {verb} en --prefix {}`.", o.prefix.display())));
     }
     if o.action == Action::Add { cmd_add(em, o) } else { cmd_remove(em, o) }
+}
+
+/// The pack that comes with a new install: English, with Premiere Pro. None when it is not wanted, for
+/// another app, and when Adobe has no English pack for this version.
+pub fn default_pack(id: &str, no_speech_pack: bool, packs: &[Pack]) -> Option<Pack> {
+    packs.iter().find(|p| comes_with(id) && !no_speech_pack && p.lang == "en").cloned()
+}
+
+fn comes_with(id: &str) -> bool {
+    id == "premiere"
+}
+
+/// `text` as one word of a shell command.
+fn quoted(text: &str) -> String {
+    if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c)) {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// The command that adds the packs `langs` later, ready to paste.
+fn add_command(prefix: &Path, id: &str, version: &str, langs: &[String]) -> String {
+    format!("mudhut speech-packs add {} --app {id} --version {version} --prefix {}", langs.join(" "), quoted(&prefix.display().to_string()))
+}
+
+/// Whether nothing of any pack is here for this app: neither in Adobe's record (`recorded`: its modules)
+/// nor on disk (a copy from Windows).
+pub fn none_here(prefix: &Path, id: &str, base: &str, recorded: &[String]) -> bool {
+    !recorded.iter().any(|m| lang_of(m).is_some()) && folders(prefix, id, base).is_empty()
+}
+
+/// For the end of `mudhut update`: every installed Premiere Pro (of the apps `ids`) without any pack, and
+/// how to add the English one. Nothing is downloaded by itself.
+pub fn without_pack(prefix: &Path, apps: &[crate::inventory::InstalledApp], ids: &[String]) -> Vec<Value> {
+    apps.iter()
+        .filter(|a| comes_with(&a.id) && ids.contains(&a.id) && a.managed_by != crate::inventory::Managed::AdoptNeeded)
+        .filter(|a| none_here(prefix, &a.id, a.base.as_deref().unwrap_or_default(), &a.modules))
+        .map(|a| {
+            let version = a.year.map(|y| y.to_string()).or_else(|| a.version.clone()).unwrap_or_default();
+            let command = add_command(prefix, &a.id, &version, &["en".to_string()]);
+            let name = format!("{} {version}", a.name);
+            json!({"app": a.id, "version": a.version, "year": a.year, "command": command,
+                   "message": format!("{name} has no Speech to Text pack, so it cannot transcribe. Add English (about 0.9 GB) with: {command}")})
+        })
+        .collect()
+}
+
+/// The folder that holds the packs of (sap, base), from the prefix on.
+pub fn packs_folder(sap: &str, base: &str) -> Option<String> {
+    let (_, dir) = APPS.iter().find(|(id, _)| crate::catalog::find(id).is_some_and(|c| c.sap == sap))?;
+    (!base.is_empty()).then(|| format!("drive_c/Program Files/Common Files/Adobe/{dir}/{base}/SpeechESL"))
+}
+
+/// The app is gone: so is what Adobe's uninstaller did not know of its packs, and the folders around
+/// them when they are empty.
+pub fn remove_leftovers(prefix: &Path, sap: &str, base: &str) {
+    let Some(dir) = packs_folder(sap, base).map(|d| prefix.join(d)) else { return };
+    let _ = std::fs::remove_dir_all(&dir);
+    for up in dir.ancestors().skip(1).take(2) {
+        if std::fs::remove_dir(up).is_err() {
+            break;
+        }
+    }
+}
+
+/// What the packs of an install are for.
+struct Job {
+    cat: crate::catalog::App,
+    prefix: PathBuf,
+    build: crate::feed::Build,
+    manifest: Manifest,
+}
+
+/// The packs `mudhut install` adds to the app: English with Premiere Pro, and the ones `--speech-pack`
+/// names. They are downloaded with the app and count in every size, but Adobe's installer gets them in
+/// a request of their own once the app is recorded. Whatever goes wrong with them is a warning with
+/// the command to add them later.
+#[derive(Default)]
+pub struct Extra {
+    job: Option<Job>,
+    /// Still to be installed.
+    packs: Vec<Pack>,
+    /// `--speech-pack` named one that is not in the plan.
+    asked: bool,
+    added: Vec<Pack>,
+    left: Vec<Pack>,
+    why: String,
+    /// Adobe has no English pack for this version.
+    no_english: bool,
+    /// `--method offline`: the packs are in this package.
+    from: Option<PathBuf>,
+    in_use: crate::cacheuse::InUse,
+    pub keep_download: bool,
+}
+
+impl Extra {
+    /// Err when `--speech-pack` names a language Adobe has no pack for: nothing was changed yet.
+    pub fn new(cat: &crate::catalog::App, prefix: &Path, build: &crate::feed::Build, manifest: &Manifest, plan: &crate::feed::DownloadPlan,
+               opts: &crate::feed::PlanOpts) -> Result<Extra> {
+        if !has_packs(cat.id) {
+            return Ok(Extra::default());
+        }
+        let there = packs_in(manifest);
+        let named = choose_packs(&there, &opts.speech_langs, cat.name)?;
+        let english = default_pack(cat.id, opts.no_speech_pack, &there);
+        let no_english = english.is_none() && comes_with(cat.id) && !opts.no_speech_pack;
+        // `--speech-packs`, or an install over an earlier build that has the pack.
+        let planned = |p: &Pack| plan.packages.iter().any(|x| p.packages.contains(&x.name));
+        let asked = named.iter().any(|p| !planned(p));
+        let mut packs: Vec<Pack> = Vec::new();
+        for p in english.into_iter().chain(named) {
+            if !planned(&p) && !packs.contains(&p) {
+                packs.push(p);
+            }
+        }
+        let job = Job { cat: cat.clone(), prefix: prefix.to_path_buf(), build: build.clone(), manifest: manifest.clone() };
+        Ok(Extra { job: Some(job), packs, asked, no_english, ..Default::default() })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packs.is_empty()
+    }
+    pub fn asked_for_more(&self) -> bool {
+        self.asked && !self.is_empty()
+    }
+    pub fn has(&self, module: &str) -> bool {
+        self.packs.iter().any(|p| p.module == module)
+    }
+    pub fn packages(&self) -> usize {
+        self.packs.iter().map(|p| p.packages.len()).sum()
+    }
+    pub fn bytes(&self) -> u64 {
+        self.packs.iter().map(|p| p.download_bytes).sum()
+    }
+    /// " with Speech to Text: English" for the dry run.
+    pub fn with_names(&self) -> String {
+        if self.is_empty() { String::new() } else { format!(", with Speech to Text: {}", names(&self.packs)) }
+    }
+    /// The modules of the whole install (`plan`: the app's own; empty means all of them).
+    pub fn with_modules(&self, plan: &[String]) -> Vec<String> {
+        plan.iter().cloned().chain(self.packs.iter().map(|p| p.module.clone())).collect()
+    }
+    /// Bytes still to download, unpacked size, and where the download goes.
+    pub fn space(&self) -> (u64, u64, Option<PathBuf>) {
+        let Some((plan, dir)) = self.plan().and_then(|p| Some((cache_dir(&p).ok()?, p))).map(|(d, p)| (p, d)) else { return Default::default() };
+        (self.bytes().saturating_sub(crate::download::bytes_on_disk(&plan, &dir)), self.packs.iter().map(|p| p.installed_bytes.max(p.download_bytes)).sum(), Some(dir))
+    }
+
+    /// The packs' packages, as `plan_add` will name them once the app is recorded.
+    fn plan(&self) -> Option<crate::feed::DownloadPlan> {
+        let j = self.job.as_ref().filter(|_| !self.is_empty())?;
+        let only = self.packs.iter().map(|p| p.module.clone()).collect();
+        let mut plan = crate::feed::plan_with(&j.build, &j.manifest, "en_US", &crate::feed::PlanOpts { only_modules: Some(only), ..Default::default() });
+        plan.packages.retain(|x| self.packs.iter().any(|p| p.packages.contains(&x.name)));
+        plan.total_bytes = plan.packages.iter().map(|x| x.bytes).sum();
+        plan.dependencies.clear();
+        Some(plan)
+    }
+
+    /// Go on without the packs that are not in yet.
+    pub fn leave_out(&mut self, why: &str) {
+        if !self.packs.is_empty() {
+            self.left.append(&mut self.packs);
+            self.why = why.to_string();
+        }
+    }
+
+    /// `--method offline` downloads nothing: only the packs that are in the package `products`.
+    pub fn only_from(&mut self, products: &Path) {
+        if self.plan().is_some_and(|p| !crate::download::missing_payloads(&p, products).is_empty()) {
+            self.leave_out("it is not in this offline package");
+        }
+        self.from = Some(products.to_path_buf());
+    }
+
+    /// Download the packs, after `before` bytes of the app.
+    pub fn fetch(&mut self, em: &Emitter, ledger: &crate::ledger::Ledger, raw: &str, before: u64) {
+        let Some(plan) = self.plan() else { return };
+        let mut run = || -> Result<()> {
+            let dir = cache_dir(&plan)?;
+            let _writing = self.in_use.begin(em, &dir)?;
+            crate::download::write_application_json(&dir, &plan.sap, raw)?;
+            crate::download::fetch_packages_of(em, ledger, &plan, &dir, before, before + plan.total_bytes)
+        };
+        if let Err(e) = run() {
+            em.note(&format!("the Speech to Text download failed; going on without it ({e:#})"));
+            self.leave_out(&format!("its download failed ({e:#})"));
+        }
+    }
+
+    /// The app is installed and recorded: add the packs. The prefix is still held for the install.
+    pub fn install(&mut self, em: &Emitter, cfg: &crate::hdpim::Config) {
+        let (Some(plan), Some(prefix)) = (self.plan(), self.job.as_ref().map(|j| j.prefix.clone())) else { return };
+        let result = self.try_install(em, cfg, &prefix, &plan);
+        let now = modules_now(&prefix, &plan.sap, &plan.base_version);
+        let (added, rest) = std::mem::take(&mut self.packs).into_iter().partition(|p| now.contains(&p.module));
+        (self.added, self.packs) = (added, rest);
+        if let Err(e) = &result {
+            em.note(&format!("Adobe's installer did not add the Speech to Text pack: {e:#}"));
+        }
+        let why = result.err().map(|e| format!("{e:#}")).unwrap_or_else(|| "it is not in Adobe's record".into());
+        self.leave_out(&format!("Adobe's installer did not add it ({})", why.lines().next().unwrap_or_default()));
+        // A damaged package would fail the same way again, so it does not stay either.
+        if !self.keep_download {
+            std::mem::take(&mut self.in_use).remove(em, &[]);
+        }
+    }
+
+    fn try_install(&mut self, em: &Emitter, cfg: &crate::hdpim::Config, prefix: &Path, plan: &crate::feed::DownloadPlan) -> Result<()> {
+        let job = self.job.as_ref().context("no app")?;
+        let (found, _) = installed(prefix, Some(job.cat.id), None)?;
+        let app = found.into_iter().find(|i| i.base() == plan.base_version).context("Adobe's record does not have the app")?;
+        let products = cache_dir(plan)?;
+        if let Some(from) = &self.from {
+            // Adobe's installer must see the packs alone (see the module comment), so not in the package.
+            crate::download::require_space(prefix, Some(&products), plan.total_bytes, plan.packages.iter().map(|x| x.extract_bytes.max(x.bytes)).sum(), "adding Speech to Text")?;
+            let _writing = self.in_use.begin(em, &products)?;
+            let raw = std::fs::read_to_string(from.join(&plan.sap).join("Application.json"))?;
+            crate::download::write_application_json(&products, &plan.sap, &raw)?;
+            for p in &plan.packages {
+                let file = Path::new(&p.sap).join(p.path.rsplit('/').next().unwrap_or(&p.path));
+                crate::download::clone_or_copy(&from.join(&file), &products.join(&file))?;
+            }
+        }
+        em.progress("speech-packs", 50, &format!("adding Speech to Text ({}) to {}", names(&self.packs), app.label()));
+        run_add(em, cfg, prefix, &app, &plan_add(&app, &job.manifest, &self.packs), &products)?;
+        em.progress("speech-packs", 100, "added");
+        Ok(())
+    }
+
+    /// The command that adds what was left out (or, before the install, everything this adds).
+    pub fn command(&self) -> String {
+        let Some(j) = &self.job else { return String::new() };
+        let packs = if self.left.is_empty() { &self.packs } else { &self.left };
+        let langs: Vec<String> = packs.iter().map(|p| p.lang.clone()).collect();
+        add_command(&j.prefix, j.cat.id, &crate::version::major(&j.build.product_version).to_string(), &langs)
+    }
+
+    /// What is told when a pack is missing.
+    fn warning(&self, dry_run: bool) -> Option<String> {
+        let j = self.job.as_ref()?;
+        let name = j.cat.name;
+        let version = crate::version::label(&j.build.product_version);
+        let mut out = Vec::new();
+        if !self.left.is_empty() {
+            let (packs, was) = (if self.left.len() == 1 { "pack" } else { "packs" }, if self.left.len() == 1 { "was" } else { "were" });
+            out.push(if dry_run {
+                format!("{name} {version} would be installed without the Speech to Text {packs} for {}: {}. Add it later with: {}", names(&self.left), self.why, self.command())
+            } else {
+                format!("{name} {version} is installed, but the Speech to Text {packs} for {} {was} not added: {}. Add it later with: {}", names(&self.left), self.why, self.command())
+            });
+        }
+        if self.no_english {
+            let list = format!("mudhut speech-packs --app {} --version {} --prefix {}", j.cat.id, crate::version::major(&j.build.product_version), quoted(&j.prefix.display().to_string()));
+            out.push(format!("Adobe has no English Speech to Text pack for {name} {version}. This lists the languages it has: {list}"));
+        }
+        (!out.is_empty()).then(|| out.join(" "))
+    }
+
+    /// Put the packs into the result of an install (`dry_run`: what it would do), with a `warning` when one
+    /// is missing. The result stays `ok:true` and the exit code 0: the app is installed.
+    pub fn report(&self, em: &Emitter, result: &mut Value, dry_run: bool) {
+        if self.packs.is_empty() && self.added.is_empty() && self.left.is_empty() && !self.no_english {
+            return;
+        }
+        let entry = |p: &Pack| json!({"lang": p.lang, "name": p.name, "module": p.module, "download_bytes": p.download_bytes, "installed_bytes": p.installed_bytes});
+        let list = |v: &[Pack]| json!(v.iter().map(entry).collect::<Vec<_>>());
+        let mut r = json!({"not_added": list(&self.left)});
+        r[if dry_run { "would_add" } else { "added" }] = list(if dry_run { &self.packs } else { &self.added });
+        if !self.left.is_empty() {
+            r["reason"] = json!(self.why);
+            r["command"] = json!(self.command());
+        }
+        result["speech_packs"] = r;
+        if let Some(w) = self.warning(dry_run) {
+            em.note(&format!("warning: {w}"));
+            result["warning"] = json!(w);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -938,5 +1228,287 @@ mod tests {
         want.iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
         assert!(missing_profile_folders(&prefix, a.product(), "me").is_empty());
         let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    // ---- packs that come with an install
+
+    fn build(m: &Manifest) -> crate::feed::Build {
+        crate::feed::Build {
+            app_id: "premiere".into(), sap: m.sap_code.clone(), feed_version: "27.0".into(), product_version: m.product_version.clone(),
+            platform: "win64".into(), build_guid: "guid-27.0.0.88".into(), verified: None, newest: None,
+        }
+    }
+
+    fn extra_of(id: &str, prefix: &Path, m: &Manifest, opts: &crate::feed::PlanOpts) -> Result<(crate::feed::DownloadPlan, Extra)> {
+        let plan = crate::feed::plan_with(&build(m), m, "en_US", opts);
+        let x = Extra::new(&crate::catalog::find(id).unwrap(), prefix, &build(m), m, &plan, opts)?;
+        Ok((plan, x))
+    }
+
+    fn langs(x: &Extra) -> Vec<&str> {
+        x.packs.iter().map(|p| p.lang.as_str()).collect()
+    }
+
+    fn opts(named: &[&str], no_speech_pack: bool) -> crate::feed::PlanOpts {
+        crate::feed::PlanOpts { speech_langs: named.iter().map(|s| s.to_string()).collect(), no_speech_pack, ..Default::default() }
+    }
+
+    /// The manifest without its English pack.
+    fn no_english() -> Manifest {
+        let mut m = manifest();
+        m.packages.package.retain(|p| !p.name.ends_with("esl_lp_en"));
+        let mods = m.modules["Module"].as_array().unwrap().iter().filter(|x| x["Id"] != "PPRO-esl_lp_en").cloned().collect::<Vec<_>>();
+        m.modules = json!({"Module": mods});
+        m
+    }
+
+    #[test]
+    fn premiere_brings_english_and_media_encoder_nothing() {
+        let (m, p) = (manifest(), Path::new("/p"));
+        let of = |id: &str, o: &crate::feed::PlanOpts| langs(&extra_of(id, p, &m, o).unwrap().1).join(" ");
+        assert_eq!(of("premiere", &opts(&[], false)), "en");
+        assert_eq!(of("premiere", &opts(&["pt"], false)), "en pt", "English stays in beside the ones named");
+        assert_eq!(of("premiere", &opts(&["English", "pt_BR", "pt"], false)), "en pt");
+        assert_eq!(of("premiere", &opts(&["pt"], true)), "pt", "--no-speech-pack: only the ones named");
+        assert_eq!(of("premiere", &opts(&[], true)), "");
+        assert_eq!(of("mediaencoder", &opts(&[], false)), "");
+        assert_eq!(of("mediaencoder", &opts(&["en"], false)), "en");
+        assert_eq!(of("photoshop", &opts(&[], false)), "");
+        assert_eq!(of("premiere", &crate::feed::PlanOpts { speech_packs: true, ..Default::default() }), "", "all 16 are in the plan itself");
+        // Over an earlier build that has the pack: the plan keeps it, as an update does.
+        let kept = crate::feed::PlanOpts { keep_modules: vec!["PPRO-esl_lp_en".into()], ..Default::default() };
+        assert_eq!(of("premiere", &kept), "");
+        assert_eq!(code(extra_of("premiere", p, &m, &opts(&["tlh"], false)).err().unwrap()), "unknown-language");
+    }
+
+    #[test]
+    fn every_size_of_an_install_counts_the_packs() {
+        let _env = crate::download::cache_env_lock();
+        let prefix = scratch("sizes");
+        std::env::set_var("XDG_CACHE_HOME", prefix.join("cache"));
+        let (plan, mut x) = extra_of("premiere", &prefix, &manifest(), &opts(&["pt"], false)).unwrap();
+        assert!(!plan.packages.iter().any(|p| p.name.contains("esl_lp")), "never in the request that installs the app");
+        assert_eq!((x.packages(), x.bytes()), (2, 910300676 + 895005716));
+        let (download, unpacked, dir) = x.space();
+        assert_eq!((download, unpacked), (x.bytes(), x.bytes()));
+        assert!(dir.unwrap().ends_with("PPRO-27.0.0.88-win64-speech/products"), "where `speech-packs add` goes on");
+        assert_eq!(x.with_modules(&plan.modules), vec!["PPRO-ObjectMask", "PPRO-esl_lp_en", "PPRO-esl_lp_pt"]);
+        let mut r = json!({"ok": true});
+        x.report(&Emitter::new(true), &mut r, true);
+        assert_eq!(r["speech_packs"]["would_add"][0]["lang"], "en");
+        assert_eq!(r["speech_packs"]["would_add"][0]["download_bytes"], 910300676u64);
+        assert!(r.get("warning").is_none());
+        // A disk that holds the app and not the packs: the app is installed without them.
+        let free = crate::snapshot::free_bytes(&prefix).unwrap();
+        for p in &mut x.packs {
+            p.installed_bytes = free;
+        }
+        crate::download::check_space_with(&prefix, None, &small(&plan), &mut x).unwrap();
+        assert!(x.is_empty());
+        let mut r = json!({"ok": true});
+        x.report(&Emitter::new(true), &mut r, false);
+        assert!(r["warning"].as_str().unwrap().contains("not enough free disk space"), "{r}");
+        std::env::remove_var("XDG_CACHE_HOME");
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    /// The plan with packages of one byte, so that it fits on any disk.
+    fn small(plan: &crate::feed::DownloadPlan) -> crate::feed::DownloadPlan {
+        let mut p = plan_add(&app("premiere", "27.0.0.88", "2027", ""), &manifest(), &[]);
+        p.packages = plan.packages.clone();
+        for x in &mut p.packages {
+            (x.bytes, x.extract_bytes) = (1, 1);
+        }
+        p.total_bytes = p.packages.len() as u64;
+        p
+    }
+
+    #[test]
+    fn a_missing_pack_is_a_warning_with_the_command() {
+        let (_, mut x) = extra_of("premiere", Path::new("/home/a b/pr"), &manifest(), &opts(&["pt"], false)).unwrap();
+        x.leave_out("its download failed (timed out)");
+        let mut r = json!({"ok": true});
+        x.report(&Emitter::new(true), &mut r, false);
+        let command = "mudhut speech-packs add en pt --app premiere --version 27 --prefix '/home/a b/pr'";
+        assert_eq!(r["speech_packs"]["command"], command);
+        assert_eq!(r["speech_packs"]["added"], json!([]));
+        assert_eq!(r["speech_packs"]["not_added"].as_array().unwrap().len(), 2);
+        let w = r["warning"].as_str().unwrap();
+        assert!(w.starts_with("Premiere Pro 27.0 is installed, but the Speech to Text packs for English and Portuguese were not added") && w.ends_with(command), "{w}");
+        assert_eq!((r["ok"].as_bool(), crate::failure::ok_exit()), (Some(true), 0));
+        assert_eq!(quoted("/home/me/it's"), "'/home/me/it'\\''s'");
+    }
+
+    #[test]
+    fn a_version_without_an_english_pack_installs_with_a_warning() {
+        let m = no_english();
+        let (_, x) = extra_of("premiere", Path::new("/p"), &m, &opts(&[], false)).unwrap();
+        assert!(x.is_empty());
+        let mut r = json!({"ok": true});
+        x.report(&Emitter::new(true), &mut r, false);
+        assert!(r["warning"].as_str().unwrap().contains("Adobe has no English Speech to Text pack for Premiere Pro 27.0"), "{r}");
+        assert!(r["warning"].as_str().unwrap().ends_with("mudhut speech-packs --app premiere --version 27 --prefix /p"));
+        let mut r = json!({"ok": true});
+        extra_of("premiere", Path::new("/p"), &m, &opts(&[], true)).unwrap().1.report(&Emitter::new(true), &mut r, false);
+        assert_eq!(r, json!({"ok": true}), "--no-speech-pack: nothing to say");
+    }
+
+    #[test]
+    fn an_offline_package_without_the_pack_still_installs() {
+        let dir = scratch("offline");
+        let (plan, mut x) = extra_of("premiere", Path::new("/p"), &manifest(), &opts(&[], false)).unwrap();
+        x.only_from(&dir);
+        assert!(x.is_empty() && x.why.contains("offline package"));
+        let (_, mut x) = extra_of("premiere", Path::new("/p"), &manifest(), &opts(&[], false)).unwrap();
+        std::fs::create_dir_all(dir.join(&plan.sap)).unwrap();
+        std::fs::File::create(dir.join(&plan.sap).join("en.zip")).unwrap().set_len(910300676).unwrap();
+        x.only_from(&dir);
+        assert_eq!(langs(&x), vec!["en"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_keeps_the_packs_at_their_new_version() {
+        let mut m = manifest();
+        for p in &mut m.packages.package {
+            p.version = "27.1.0.5".into();
+        }
+        let plan = crate::feed::plan_with(&build(&m), &m, "en_US", &crate::feed::PlanOpts { only_modules: Some(vec!["PPRO-esl_lp_pt".into()]), ..Default::default() });
+        let pt: Vec<_> = plan.packages.iter().filter(|p| p.name.contains("esl_lp")).map(|p| (p.name.as_str(), p.version.as_str())).collect();
+        assert_eq!(pt, vec![("AdobePremierePro27AllTrial-esl_lp_pt", "27.1.0.5")]);
+        assert_eq!((plan.modules.as_slice(), plan.total_bytes), (["PPRO-esl_lp_pt".to_string()].as_slice(), 2500000000 + 895005716));
+    }
+
+    /// A prefix with Premiere Pro 27.0.0.88 as Adobe's installer leaves it.
+    fn premiere_prefix(name: &str, modules: &str) -> PathBuf {
+        let prefix = scratch(name);
+        crate::hdpimdb::tests::make_db(&prefix.join(crate::hdpimdb::DB_REL), &[("PPRO", "27.0", &[
+            ("BaseVersion", "27.0"), ("BuildVersion", "27.0.0.88"), ("BuildGuid", "guid-27.0.0.88"), ("InstallDir", "C:\\Program Files\\Adobe"),
+            ("AppLaunch", "[INSTALLDIR]\\Adobe Premiere Pro 2027\\Adobe Premiere Pro.exe"), ("InstallLang", "en_US"), ("modules", modules),
+        ], &[])]);
+        let exe = prefix.join("drive_c/Program Files/Adobe/Adobe Premiere Pro 2027/Adobe Premiere Pro.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+        prefix
+    }
+
+    #[test]
+    fn a_premiere_without_any_pack_is_told_how_to_add_one() {
+        let ids = ["premiere".to_string()];
+        let hints = |prefix: &Path, ids: &[String]| without_pack(prefix, &crate::inventory::inventory(&prefix.display().to_string()).unwrap().apps, ids);
+        let prefix = premiere_prefix("hint", "PPRO-ObjectMask");
+        let h = hints(&prefix, &ids);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0]["command"], format!("mudhut speech-packs add en --app premiere --version 2027 --prefix {}", prefix.display()));
+        assert!(hints(&prefix, &["photoshop".into()]).is_empty(), "only for the apps of this update");
+        // A pack copied in by hand works too.
+        std::fs::create_dir_all(prefix.join(packs_folder("PPRO", "27.0").unwrap()).join("2.2.11/en")).unwrap();
+        assert!(hints(&prefix, &ids).is_empty());
+        let other = premiere_prefix("hint2", "PPRO-esl_lp_pt");
+        assert!(hints(&other, &ids).is_empty(), "one language is enough");
+        for d in [prefix, other] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn removing_the_app_leaves_no_pack_and_no_other_app_loses_one() {
+        let prefix = scratch("gone");
+        let at = |sap: &str, base: &str| prefix.join(packs_folder(sap, base).unwrap()).join("2.2.11/en");
+        for (sap, base) in [("PPRO", "27.0"), ("PPRO", "26.0"), ("AME", "27.0")] {
+            std::fs::create_dir_all(at(sap, base)).unwrap();
+        }
+        remove_leftovers(&prefix, "PPRO", "");
+        remove_leftovers(&prefix, "PHSP", "27.0");
+        remove_leftovers(&prefix, "PPRO", "27.0");
+        let common = prefix.join("drive_c/Program Files/Common Files/Adobe");
+        assert!(!common.join("Premiere Pro/27.0").exists() && at("PPRO", "26.0").exists() && at("AME", "27.0").exists());
+        remove_leftovers(&prefix, "PPRO", "26.0");
+        assert!(!common.join("Premiere Pro").exists() && common.is_dir());
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    /// Roll an update back that found no pack: the one that came later goes too.
+    #[test]
+    fn a_rollback_takes_the_packs_back_with_the_app() {
+        for (name, had) in [("back-none", None), ("back-old", Some("2.2.11/en"))] {
+            let prefix = premiere_prefix(name, if had.is_some() { "PPRO-esl_lp_en" } else { "" });
+            let esl = prefix.join(packs_folder("PPRO", "27.0").unwrap());
+            if let Some(d) = had {
+                std::fs::create_dir_all(esl.join(d)).unwrap();
+                std::fs::write(esl.join(d).join("model.bin"), "old").unwrap();
+            }
+            let db = crate::hdpimdb::Db::read(&prefix).unwrap().unwrap();
+            let entries = crate::snapshot::scope(&prefix, "drive_c/Program Files/Adobe/Adobe Premiere Pro 2027", db.product("PPRO", "27.0"), &[]);
+            let (dir, mut meta) = crate::snapshot::create(&prefix, "premiere", "PPRO", Some("27.0.0.88"), Some("27.1.0.5"), entries).unwrap();
+            // The update brings another engine folder, and the user adds a language after it.
+            let _ = std::fs::remove_dir_all(&esl);
+            std::fs::create_dir_all(esl.join("2.3.0/en")).unwrap();
+            std::fs::write(esl.join("2.3.0/en/model.bin"), "new").unwrap();
+            crate::snapshot::commit(&prefix, &dir, &mut meta).unwrap();
+            std::fs::create_dir_all(esl.join("2.3.0/pt")).unwrap();
+            std::fs::write(esl.join("2.3.0/pt/model.bin"), "later").unwrap();
+            crate::snapshot::restore(&prefix, &dir, &mut meta, crate::snapshot::When::Later).unwrap();
+            assert!(!esl.join("2.3.0").exists(), "{name}");
+            match had {
+                Some(d) => assert_eq!(std::fs::read_to_string(esl.join(d).join("model.bin")).unwrap(), "old"),
+                None => assert!(!esl.exists()),
+            }
+            assert!(!crate::state::dir(&prefix).join("kept").exists(), "{name}: a pack is not a file of the user's");
+            let _ = std::fs::remove_dir_all(&prefix);
+        }
+    }
+
+    /// Adobe's installer played by a script: `body` runs in place of the wine that would start it.
+    fn fake_installer(prefix: &Path, body: &str) -> crate::hdpim::Config {
+        use std::os::unix::fs::PermissionsExt;
+        let wine = prefix.join("wine");
+        std::fs::write(&wine, format!("#!/bin/sh\ncase \"$*\" in *HDPIM.dll*) ;; *) exit 0 ;; esac\ncp \"$PWD\"/driver-*.xml '{0}/request.xml'\n{body}\n", prefix.display())).unwrap();
+        std::fs::set_permissions(&wine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::hdpim::Config { wine, hdpim_host: "host.exe".into(), extractor: "x".into(), register: "x".into(), accc_packages: "x".into() }
+    }
+
+    /// An `Extra` with the English pack staged as after its download (in a folder of its own, not the cache).
+    fn staged(prefix: &Path) -> Extra {
+        let m = manifest();
+        let package = prefix.join("package");
+        std::fs::create_dir_all(package.join("PPRO")).unwrap();
+        std::fs::write(package.join("PPRO/Application.json"), "{}").unwrap();
+        std::fs::File::create(package.join("PPRO/en.zip")).unwrap().set_len(910300676).unwrap();
+        let mut x = extra_of("premiere", prefix, &m, &opts(&[], false)).unwrap().1;
+        x.only_from(&package);
+        x
+    }
+
+    #[test]
+    fn the_pack_goes_in_after_the_app_and_its_failure_leaves_the_app() {
+        let _env = crate::download::cache_env_lock();
+        let esl = "drive_c/Program Files/Common Files/Adobe/Premiere Pro/27.0/SpeechESL/2.2.11/en";
+        let half = format!("mkdir -p \"$WINEPREFIX/{esl}\"; echo half > \"$WINEPREFIX/{esl}/model.bin\"");
+        let record = format!(
+            "python3 -c \"import sqlite3,os; c=sqlite3.connect(os.environ['WINEPREFIX']+'/{}'); c.execute(\\\"update product_installation_meta_info set Value='PPRO-ObjectMask,PPRO-esl_lp_en' where Key='modules'\\\"); c.commit()\"",
+            crate::hdpimdb::DB_REL);
+        for (name, body, works) in [
+            ("good", format!("{half}\n{record}\necho 'All 1 tasks completed.'"), true),
+            ("damaged", format!("{half}\necho 'extract failed'; exit 3"), false),
+        ] {
+            let prefix = premiere_prefix(name, "PPRO-ObjectMask");
+            std::env::set_var("XDG_CACHE_HOME", prefix.join("cache"));
+            let cfg = fake_installer(&prefix, &body);
+            let mut x = staged(&prefix);
+            x.install(&Emitter::new(true), &cfg);
+            let mut r = json!({"ok": true});
+            x.report(&Emitter::new(true), &mut r, false);
+            let xml = std::fs::read_to_string(prefix.join("request.xml")).unwrap();
+            assert!(xml.contains("<Id>PPRO-ObjectMask</Id>") && xml.contains("<Id>PPRO-esl_lp_en</Id>") && !xml.contains("<Dependency>"), "{xml}");
+            assert_eq!(prefix.join(esl).exists(), works, "{name}: no half pack stays");
+            assert_eq!(r["speech_packs"][if works { "added" } else { "not_added" }][0]["lang"], "en", "{r}");
+            assert_eq!(r.get("warning").is_some(), !works, "{r}");
+            assert!(crate::hdpim::installed_exe_for(&prefix, &crate::catalog::find("premiere").unwrap(), "PPRO", "27.0").is_some());
+            assert!(!prefix.join("cache/mudhut/PPRO-27.0.0.88-win64-speech").exists(), "{name}: the package does not stay");
+            assert!(prefix.join("package/PPRO/en.zip").exists(), "the offline package is only read");
+            let _ = std::fs::remove_dir_all(&prefix);
+        }
+        std::env::remove_var("XDG_CACHE_HOME");
     }
 }

@@ -256,6 +256,9 @@ enum Cmd {
         /// downloaded; a blocked build never is.
         #[arg(long)]
         allow_unverified: bool,
+        /// Premiere Pro: leave out the English Speech to Text pack (about 0.9 GB).
+        #[arg(long)]
+        no_speech_pack: bool,
     },
 }
 
@@ -308,16 +311,21 @@ struct InstallArgs {
     #[arg(long, value_name = "MAJOR")]
     version: Option<u64>,
 
-    /// Also install the speech-to-text language packs (Premiere Pro and Media Encoder; about
-    /// 14.5 GB). Off by default, as in Creative Cloud.
-    #[arg(long)]
+    /// Also install all 16 speech-to-text language packs (Premiere Pro and Media Encoder; about
+    /// 14.5 GB). Without it Premiere Pro comes with the English one, Media Encoder with none.
+    #[arg(long, conflicts_with = "no_speech_pack")]
     speech_packs: bool,
 
-    /// Also install one speech-to-text language pack (Premiere Pro and Media Encoder; about 900 MB
-    /// each), e.g. `--speech-pack en`. Repeatable. Premiere's Speech to Text needs the pack of the
-    /// language that is spoken. Later: `mudhut speech-packs add`.
+    /// Also install this speech-to-text language pack (Premiere Pro and Media Encoder; about 900 MB
+    /// each), e.g. `--speech-pack pt`. Repeatable. Premiere Pro still gets the English pack too; add
+    /// --no-speech-pack to install only the ones you name. Later: `mudhut speech-packs add`.
     #[arg(long, value_name = "LANG")]
     speech_pack: Vec<String>,
+
+    /// Premiere Pro: leave out the English Speech to Text pack (about 0.9 GB), which is installed
+    /// with it by default. With --speech-pack: only the languages named there.
+    #[arg(long)]
+    no_speech_pack: bool,
 
     /// After Effects: also install Cinema 4D (Adobe's "Cinema 4D by Maxon" add-on, which installs
     /// Maxon Cinema 4D; about 1.8 GB). Off by default, as in Creative Cloud, which installs it only
@@ -430,6 +438,7 @@ fn main() -> ExitCode {
                     major: a.version,
                     speech_packs: a.speech_packs,
                     speech_langs: a.speech_pack.clone(),
+                    no_speech_pack: a.no_speech_pack,
                     with_modules: with_modules(&a),
                     allow_unverified: a.allow_unverified,
                     remove_previous: a.remove_previous.clone(),
@@ -445,7 +454,14 @@ fn main() -> ExitCode {
             // offline: packages are encrypted -> the same HDPIM engine as download,
             // but resolved fully locally from the staged package (no network).
             Method::Offline => {
-                offline::install(&em, a.app.as_deref(), a.source.as_deref(), &a.prefix, a.dry_run, a.lang.as_deref(), &with_modules(&a), &a.speech_pack)
+                let opts = feed::PlanOpts {
+                    speech_langs: a.speech_pack.clone(),
+                    no_speech_pack: a.no_speech_pack,
+                    with_modules: with_modules(&a),
+                    language: a.lang.clone(),
+                    ..Default::default()
+                };
+                offline::install(&em, a.app.as_deref(), a.source.as_deref(), &a.prefix, a.dry_run, &opts)
             }
         }),
         Cmd::Ledger => ledger::cmd_ledger(&em),
@@ -470,8 +486,8 @@ fn main() -> ExitCode {
         Cmd::SpeechPacks { action, langs, prefix, app, version, dry_run, keep_download } => {
             speechpacks::cmd(&em, &speechpacks::Opts { action, langs, prefix, app, version, dry_run, keep_download })
         }
-        Cmd::Download { app, lang, dest, core_only, only, allow_unverified } => {
-            feed::cmd_download(&em, &app, &lang, dest.as_deref(), core_only, only.as_deref(), allow_unverified)
+        Cmd::Download { app, lang, dest, core_only, only, allow_unverified, no_speech_pack } => {
+            feed::cmd_download(&em, &app, &lang, dest.as_deref(), core_only, only.as_deref(), allow_unverified, no_speech_pack)
         }
     };
 
@@ -671,7 +687,12 @@ mod tests {
         };
         let a = install(&["mudhut", "install", "premiere", "--method", "download", "--prefix", "/p", "--speech-pack", "en", "--speech-pack", "pt"]);
         assert!(a.speech_pack == ["en", "pt"] && !a.speech_packs && speech_pack_applies(&a).is_ok());
-        assert!(install(&["mudhut", "install", "premiere", "--method", "download", "--prefix", "/p"]).speech_pack.is_empty(), "off by default");
+        let a = install(&["mudhut", "install", "premiere", "--method", "download", "--prefix", "/p"]);
+        assert!(a.speech_pack.is_empty() && !a.no_speech_pack, "English comes by default (speechpacks::default_pack)");
+        let a = install(&["mudhut", "install", "premiere", "--method", "download", "--prefix", "/p", "--no-speech-pack", "--speech-pack", "pt"]);
+        assert!(a.no_speech_pack && speech_pack_applies(&a).is_ok());
+        assert!(speech_pack_applies(&install(&["mudhut", "install", "photoshop", "--method", "download", "--prefix", "/p", "--no-speech-pack"])).is_ok(), "nothing to leave out");
+        assert!(Cli::try_parse_from(["mudhut", "install", "premiere", "--prefix", "/p", "--speech-packs", "--no-speech-pack"]).is_err());
         assert!(speech_pack_applies(&install(&["mudhut", "install", "photoshop", "--method", "download", "--prefix", "/p", "--speech-pack", "en"])).is_err());
         assert!(speech_pack_applies(&install(&["mudhut", "install", "premiere", "--method", "windows", "--prefix", "/p", "--speech-pack", "en"])).is_err());
     }

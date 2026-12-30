@@ -76,9 +76,7 @@ pub fn install(
     source: Option<&Path>,
     prefix: &Path,
     dry_run: bool,
-    lang: Option<&str>,
-    with_modules: &[String],
-    speech_langs: &[String],
+    opts: &crate::feed::PlanOpts,
 ) -> Result<()> {
     let app_id = app.context(
         "`--method offline` installs one app at a time — pass an app id (e.g. photoshop)",
@@ -118,11 +116,11 @@ pub fn install(
     // The language is chosen among what the PACKAGE staged, not what Adobe offers: an offline
     // package holds the languages it was made with.
     let (lang, why) =
-        staged_language(lang, crate::lang::desktop_language().as_deref(), &manifest, &build, &products)?;
+        staged_language(opts.language.as_deref(), crate::lang::desktop_language().as_deref(), &manifest, &build, &products)?;
     em.note(&format!("install language: {why}"));
-    let opts = crate::feed::PlanOpts { with_modules: with_modules.to_vec(), speech_langs: speech_langs.to_vec(), ..Default::default() };
-    let opts = crate::download::with_speech_packs(&opts, &manifest, cat.name)?;
-    let mut plan = crate::feed::plan_with(&build, &manifest, &lang, &opts);
+    let mut plan = crate::feed::plan_with(&build, &manifest, &lang, opts);
+    let mut extra = crate::speechpacks::Extra::new(&cat, prefix, &build, &manifest, &plan, opts)?;
+    extra.only_from(&products);
     if plan.packages.is_empty() {
         bail!("the staged {} manifest lists no {lang} packages", cat.name);
     }
@@ -190,7 +188,7 @@ pub fn install(
             prefix.display()
         ));
         if em.is_json() {
-            em.result(&serde_json::json!({
+            let mut result = serde_json::json!({
                 "ok": true,
                 "dry_run": true,
                 "method": "offline",
@@ -199,7 +197,11 @@ pub fn install(
                 "dependencies": plan.dependencies.iter().map(|d| d.sap.clone()).collect::<Vec<_>>(),
                 "packages_verified": true,
                 "prefix": prefix.display().to_string(),
-            }));
+            });
+            extra.report(em, &mut result, true);
+            em.result(&result);
+        } else {
+            extra.report(em, &mut serde_json::json!({}), true);
         }
         return Ok(());
     }
@@ -250,7 +252,7 @@ pub fn install(
     };
 
     let r = crate::download::hdpim_install_and_provision(
-        em, &cat, &plan, &driver_xml, &products, prefix, "offline", dry_run,
+        em, &cat, &plan, &driver_xml, &products, prefix, "offline", None, &mut extra,
     );
     if let Some(dir) = scratch {
         let _ = fs::remove_dir_all(dir);

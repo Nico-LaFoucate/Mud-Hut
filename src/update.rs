@@ -975,9 +975,18 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
             );
         }
     }
+    // A Premiere Pro from before installs brought the English speech-to-text pack: say how to add it.
+    let ids: Vec<String> = wanted.iter().filter(|_| ok).map(|a| a.id.clone()).collect();
+    let no_pack = crate::inventory::inventory(&prefix_s).map(|i| crate::speechpacks::without_pack(prefix, &i.apps, &ids)).unwrap_or_default();
+    if !em.is_json() {
+        for m in no_pack.iter().filter_map(|h| h["message"].as_str()) {
+            outln!("{m}");
+        }
+    }
     em.result(&json!({
         "ok": ok,
         "prefix": prefix_s,
+        "without_speech_pack": no_pack,
         "apps": outcomes.iter().map(|x| { let mut v = x.json(); v.as_object_mut().map(|m| m.remove("event")); v }).collect::<Vec<_>>(),
         "provisioned": provisioned,
         "exit": exit,

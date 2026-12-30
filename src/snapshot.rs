@@ -328,6 +328,11 @@ pub fn scope(prefix: &Path, app_dir_rel: &str, product: Option<&Product>, deps: 
     };
     if let Some(p) = product {
         add_product(p, &mut trees);
+        // All speech-to-text packs, also one a new build brings into another folder and one added after
+        // the update: a rollback leaves none that the earlier record does not have.
+        if let Some(d) = crate::speechpacks::packs_folder(&p.sap, p.base().unwrap_or_default()).filter(|d| !prefix.join(d).is_symlink()) {
+            trees.insert(d);
+        }
     }
     for d in deps {
         add_product(d, &mut trees);
@@ -592,10 +597,10 @@ fn stamp(m: &fs::Metadata) -> Stamp {
     (m.len(), m.mtime(), m.mtime_nsec())
 }
 
-/// Adobe's own records (`caps`, `Installers`): nothing in them is the user's.
+/// Adobe's own records (`caps`, `Installers`) and speech-to-text packs: nothing in them is the user's.
 fn is_record(e: &Entry) -> bool {
     let rel = e.rel.to_ascii_lowercase();
-    rel.ends_with("/common files/adobe/caps") || rel.ends_with("/common files/adobe/installers")
+    rel.ends_with("/common files/adobe/caps") || rel.ends_with("/common files/adobe/installers") || rel.ends_with("/speechesl")
 }
 
 /// The folders the user may have put files into (plug-ins, scripts, presets).

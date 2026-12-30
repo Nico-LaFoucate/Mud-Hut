@@ -71,7 +71,6 @@ pub fn install(
     let (lang, why) = crate::lang::choose(opts.language.as_deref(), crate::lang::desktop_language().as_deref(),
                                           &crate::lang::available(&manifest))?;
     em.note(&format!("install language: {why}"));
-    let opts = &with_speech_packs(opts, &manifest, cat.name)?;
     let mut plan = crate::feed::plan_with(&build, &manifest, &lang, opts);
     // Installing over a recorded copy of the same version (a newer build of it): keep the modules
     // Adobe's record lists, as an update does. A prefix whose After Effects has Cinema 4D keeps it;
@@ -82,8 +81,12 @@ pub fn install(
         o.keep_modules.extend(recorded.clone());
         plan = crate::feed::plan_with(&build, &manifest, &lang, &o);
     }
-    if !plan.skipped_modules.is_empty() {
-        em.note(&format!("left out (as Creative Cloud does by default): {}", skipped_names(&manifest, &plan.skipped_modules)));
+    // The speech-to-text packs that come with the app, unless they are in the plan already.
+    let mut extra = crate::speechpacks::Extra::new(&cat, prefix, &build, &manifest, &plan, opts)?;
+    extra.keep_download = keep_download;
+    let left_out: Vec<String> = plan.skipped_modules.iter().filter(|m| !extra.has(m)).cloned().collect();
+    if !left_out.is_empty() {
+        em.note(&format!("left out: {}", skipped_names(&manifest, &left_out)));
     }
     let dep_builds = crate::feed::resolve_dependencies(em, &ledger, &plan.dependencies, minimal)?;
 
@@ -112,12 +115,12 @@ pub fn install(
     // Already installed: re-running a finished install downloaded gigabytes and then failed in
     // Adobe's installer (HDPIM 130, "already installed").
     if already_installed(prefix, &plan) {
-        let new: Vec<&str> = opts.with_modules.iter().filter(|m| !recorded.contains(m)).filter_map(|m| m.split_once("-esl_lp_").map(|(_, l)| l)).collect();
-        if !new.is_empty() {
+        if extra.asked_for_more() {
             return Err(crate::failure::Failure::new("already-installed", crate::failure::EX_FAIL, format!(
-                "{} {} is already installed. Add its speech-to-text packs with `mudhut speech-packs add {} --app {} --prefix {}`. Nothing was changed.",
-                cat.name, plan.product_version, new.join(" "), cat.id, prefix.display()))
+                "{} {} is already installed. Add its speech-to-text packs with `{}`. Nothing was changed.",
+                cat.name, plan.product_version, extra.command()))
                 .with("prefix_changed", false)
+                .with("command", extra.command())
                 .into());
         }
         em.note(&format!("{} {} is already installed in {}", cat.name, plan.product_version, prefix.display()));
@@ -135,6 +138,11 @@ pub fn install(
                 in_use.remove(em, &[]);
             }
         }
+        // Installed before without a pack: nothing is downloaded by itself, only said.
+        if crate::speechpacks::none_here(prefix, cat.id, &plan.base_version, &recorded) {
+            extra.leave_out("it was not installed with the app");
+            extra.report(em, &mut result, false);
+        }
         if em.is_json() {
             em.result(&result);
         }
@@ -142,26 +150,32 @@ pub fn install(
     }
 
     if dry_run {
+        let _ = check_space_with(prefix, Some(&products), &plan, &mut extra);
         let dep_saps: Vec<&str> = plan.dependencies.iter().map(|d| d.sap.as_str()).collect();
         em.note(&format!(
-            "(dry run) would download {} package(s) ({:.2} GiB) + deps [{}], then HDPIM-install {} into {}",
-            plan.packages.len(),
-            plan.total_bytes as f64 / (1u64 << 30) as f64,
+            "(dry run) would download {} package(s) ({:.2} GiB{}) + deps [{}], then HDPIM-install {} into {}",
+            plan.packages.len() + extra.packages(),
+            (plan.total_bytes + extra.bytes()) as f64 / (1u64 << 30) as f64,
+            extra.with_names(),
             dep_saps.join(", "),
             cat.name,
             prefix.display()
         ));
         if em.is_json() {
-            em.result(&serde_json::json!({
+            let mut result = serde_json::json!({
                 "ok": true, "dry_run": true, "method": "download", "app": cat.id,
                 "product_version": plan.product_version, "base_version": plan.base_version,
                 "verified": build.verified, "newest": build.newest,
                 "label": crate::version::label(&plan.product_version),
                 "newest_label": build.newest.as_deref().map(crate::version::label),
-                "packages": plan.packages.len(), "download_bytes": plan.total_bytes,
-                "modules": plan.modules, "skipped_modules": plan.skipped_modules, "dependencies": dep_saps,
+                "packages": plan.packages.len() + extra.packages(), "download_bytes": plan.total_bytes + extra.bytes(),
+                "modules": extra.with_modules(&plan.modules), "skipped_modules": left_out, "dependencies": dep_saps,
                 "prefix": prefix.display().to_string(),
-            }));
+            });
+            extra.report(em, &mut result, true);
+            em.result(&result);
+        } else {
+            extra.report(em, &mut serde_json::json!({}), true);
         }
         return Ok(());
     }
@@ -188,10 +202,10 @@ pub fn install(
     let _ = crate::state::write_state(prefix, &st);
     let _clear = ClearInProgress(prefix);
     let in_source = source.is_some_and(|s| product_in(s, &plan, &raw_manifest));
-    check_space(prefix, (!in_source).then_some(products.as_path()), &plan)?;
+    check_space_with(prefix, (!in_source).then_some(products.as_path()), &plan, &mut extra)?;
 
     let mut in_use = crate::cacheuse::InUse::default();
-    let roots = stage(em, &ledger, &plan, &raw_manifest, &dep_builds, &cache, source, &mut in_use)?;
+    let roots = stage(em, &ledger, &plan, &raw_manifest, &dep_builds, &cache, source, &mut in_use, &mut extra)?;
 
     // Write the DriverInfo beside the packages (EsdDirectory is relative to it), or for a
     // `--source` into a scratch dir with absolute paths (as offline.rs does for a read-only one).
@@ -212,7 +226,7 @@ pub fn install(
     let _ = crate::state::write_state(prefix, &st);
 
     // Shared HDPIM tail (same engine `offline` uses).
-    let installed = hdpim_install_and_provision_opts(em, &cat, &plan, &driver_xml, &xml_dir, prefix, "download", dry_run, opts.remove_previous.as_deref());
+    let installed = hdpim_install_and_provision(em, &cat, &plan, &driver_xml, &xml_dir, prefix, "download", opts.remove_previous.as_deref(), &mut extra);
     if source.is_some() {
         let _ = fs::remove_dir_all(&xml_dir);
     }
@@ -325,9 +339,10 @@ fn stage(
     cache: &Path,
     source: Option<&Path>,
     in_use: &mut crate::cacheuse::InUse,
+    extra: &mut crate::speechpacks::Extra,
 ) -> Result<BTreeMap<String, PathBuf>> {
     let mut roots = BTreeMap::new();
-    let mut fetch = |p: &DownloadPlan, raw: &str| -> Result<PathBuf> {
+    let mut fetch = |p: &DownloadPlan, raw: &str, more: u64| -> Result<PathBuf> {
         let dir = products_in(cache, if source.is_some() { p } else { plan });
         if source.is_some() {
             em.note(&format!("{} is not complete in --source; downloading what is missing into {}", p.sap, dir.display()));
@@ -335,16 +350,18 @@ fn stage(
         let _writing = in_use.begin(em, &dir)?;
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         write_application_json(&dir, &p.sap, raw)?;
-        fetch_packages(em, ledger, p, &dir)?;
+        fetch_packages_of(em, ledger, p, &dir, 0, p.total_bytes + more)?;
         Ok(dir)
     };
 
     // The product itself.
-    let root = match source.filter(|s| product_in(s, plan, raw_manifest)) {
-        Some(s) => s.to_path_buf(),
-        None => fetch(plan, raw_manifest)?,
+    let (root, done) = match source.filter(|s| product_in(s, plan, raw_manifest)) {
+        Some(s) => (s.to_path_buf(), 0),
+        None => (fetch(plan, raw_manifest, extra.bytes())?, plan.total_bytes),
     };
     roots.insert(plan.sap.clone(), root);
+    // Its speech-to-text packs, in the same count. Without them the install goes on.
+    extra.fetch(em, ledger, raw_manifest, done);
 
     // Each dependency component.
     for db in dep_builds {
@@ -353,7 +370,7 @@ fn stage(
             Some(s) => s.to_path_buf(),
             None => {
                 let (manifest, raw) = crate::feed::fetch_manifest(em, ledger, db)?;
-                fetch(&crate::feed::plan(db, &manifest, &plan.language), &raw)?
+                fetch(&crate::feed::plan(db, &manifest, &plan.language), &raw, 0)?
             }
         };
         roots.insert(db.sap.clone(), root);
@@ -392,6 +409,9 @@ pub(crate) fn missing_payloads(plan: &DownloadPlan, products: &Path) -> Vec<Stri
 /// The shared install tail for the HDPIM-engine methods (`download` + `offline`):
 /// discover + run the decrypt-install engine, seed the app's UI fonts, provision
 /// the prefix, install the menu launcher, and emit the terminal `result` event.
+///
+/// The speech-to-text packs (`extra`) go in as a step of their own once Adobe's record has the app: one
+/// request with both would lose the app when only a pack is damaged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hdpim_install_and_provision(
     em: &Emitter,
@@ -401,22 +421,8 @@ pub(crate) fn hdpim_install_and_provision(
     products: &Path,
     prefix: &Path,
     method: &str,
-    dry_run: bool,
-) -> Result<()> {
-    hdpim_install_and_provision_opts(em, cat, plan, driver_xml, products, prefix, method, dry_run, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn hdpim_install_and_provision_opts(
-    em: &Emitter,
-    cat: &crate::catalog::App,
-    plan: &DownloadPlan,
-    driver_xml: &Path,
-    products: &Path,
-    prefix: &Path,
-    method: &str,
-    dry_run: bool,
     remove_previous: Option<&str>,
+    extra: &mut crate::speechpacks::Extra,
 ) -> Result<()> {
     let cfg = crate::hdpim::discover(&repo_tools_dir()?, accc_packages_dir(em)?, Some(prefix))?;
     let expect = crate::hdpim::Expect {
@@ -426,12 +432,12 @@ pub(crate) fn hdpim_install_and_provision_opts(
         without_module: None,
         with_modules: plan.modules.iter().filter(|m| m.contains("-esl_lp_")).cloned().collect(),
     };
-    let exe = crate::hdpim::install(em, &cfg, prefix, cat, &expect, driver_xml, products, dry_run)?;
-
-    if dry_run {
-        return Ok(());
-    }
+    let exe = crate::hdpim::install(em, &cfg, prefix, cat, &expect, driver_xml, products, false)?;
     let removed = remove_previous.map(|want| remove_previous_major(em, &cfg, prefix, cat, plan, want)).unwrap_or_default();
+    extra.install(em, &cfg);
+    if crate::hdpim::installed_exe_for(prefix, cat, &plan.sap, &plan.base_version).is_none() {
+        bail!("{} was installed, but it is gone after its speech-to-text pack was added. Install it again with --no-speech-pack.", cat.name);
+    }
     // Seed the app's shipped UI fonts (Adobe Clean) into windows/Fonts BEFORE the
     // provision below registers them. HDPIM leaves these only under the app's
     // Resources/ui-fonts; without this the provisioned Segoe UI->Adobe Clean font
@@ -452,6 +458,7 @@ pub(crate) fn hdpim_install_and_provision_opts(
         "exe": exe.display().to_string(),
         "removed_previous": removed,
     });
+    extra.report(em, &mut result, false);
     report_provision(em, &mut result, cat.name, why);
     if em.is_json() {
         em.result(&result);
@@ -574,16 +581,10 @@ pub(crate) fn uninstall_product(
     let _ = fs::remove_dir_all(&dir);
     if r.is_ok() {
         crate::snapshot::retire(prefix, old);
+        // Half of a pack, or one copied in by hand: Adobe's uninstaller does not know it.
+        crate::speechpacks::remove_leftovers(prefix, &old.sap, old.base().unwrap_or_default());
     }
     r.map(|_| ())
-}
-
-/// `opts` with the packs of `--speech-pack` as modules of this build. Err names the languages there are.
-pub(crate) fn with_speech_packs(opts: &crate::feed::PlanOpts, manifest: &crate::feed::Manifest, app: &str) -> Result<crate::feed::PlanOpts> {
-    let mut o = opts.clone();
-    let packs = crate::speechpacks::choose_packs(&crate::speechpacks::packs_in(manifest), &o.speech_langs, app)?;
-    o.with_modules.extend(packs.into_iter().map(|p| p.module));
-    Ok(o)
 }
 
 /// The modules Adobe's record lists for (sap, base) in `prefix`; empty without a record.
@@ -594,7 +595,7 @@ fn recorded_modules(prefix: &Path, sap: &str, base: &str) -> Vec<String> {
     }
 }
 
-/// "Cinema 4D by Maxon (--cinema-4d), 16 speech-to-text packs (--speech-packs)" for the note.
+/// "Cinema 4D by Maxon (ask with --cinema-4d), 15 speech-to-text language pack(s) (...)" for the note.
 fn skipped_names(manifest: &crate::feed::Manifest, ids: &[String]) -> String {
     let mods = manifest.module_list();
     let speech = mods.iter().filter(|m| ids.contains(&m.id) && m.is_speech_pack()).count();
@@ -607,7 +608,7 @@ fn skipped_names(manifest: &crate::feed::Manifest, ids: &[String]) -> String {
         })
         .collect();
     if speech > 0 {
-        parts.push(format!("{speech} speech-to-text language pack(s) (Speech to Text needs the one for the language that is spoken: --speech-pack en, or later `mudhut speech-packs add en`; all of them: --speech-packs)"));
+        parts.push(format!("{speech} speech-to-text language pack(s) (one of them: --speech-pack <code>, or later `mudhut speech-packs add <code>`; all: --speech-packs)"));
     }
     parts.join(", ")
 }
@@ -651,9 +652,26 @@ fn existing(p: &Path) -> PathBuf {
 /// Free space for an install, before anything is fetched (see `require_space`). What an earlier
 /// try left in the cache already takes its space: counting it again refused a retry that fits.
 fn check_space(prefix: &Path, cache: Option<&Path>, plan: &DownloadPlan) -> Result<()> {
+    check_space_for(prefix, cache, plan, None)
+}
+
+/// `check_space` with the speech-to-text packs. When only they do not fit, they are left out: a full
+/// disk must not cost anybody the app.
+pub(crate) fn check_space_with(prefix: &Path, cache: Option<&Path>, plan: &DownloadPlan, extra: &mut crate::speechpacks::Extra) -> Result<()> {
+    let Err(e) = check_space_for(prefix, cache, plan, Some(extra)) else { return Ok(()) };
+    if extra.is_empty() || check_space(prefix, cache, plan).is_err() {
+        return Err(e);
+    }
+    extra.leave_out("there is not enough free disk space for it");
+    Ok(())
+}
+
+fn check_space_for(prefix: &Path, cache: Option<&Path>, plan: &DownloadPlan, extra: Option<&crate::speechpacks::Extra>) -> Result<()> {
+    let (packs, packs_unpacked, packs_dir) = extra.map(|x| x.space()).unwrap_or_default();
     let unpacked: u64 = plan.packages.iter().map(|x| if x.extract_bytes > 0 { x.extract_bytes } else { x.bytes * 2 }).sum();
-    let download = plan.total_bytes.saturating_sub(cache.map(|c| bytes_on_disk(plan, c)).unwrap_or(0));
-    require_space(prefix, cache, download, unpacked, &format!("installing {}", plan.name))
+    // Without a `cache` the caller's --source has the app's packages.
+    let download = cache.map(|c| plan.total_bytes.saturating_sub(bytes_on_disk(plan, c))).unwrap_or(0);
+    require_space(prefix, cache.or(packs_dir.as_deref()), download + packs, unpacked + packs_unpacked, &format!("installing {}", plan.name))
 }
 
 /// The packages land in the download cache (`cache`; None when a caller-supplied `--source` has
@@ -691,6 +709,13 @@ pub(crate) fn require_space(prefix: &Path, cache: Option<&Path>, download: u64, 
         }
     }
     Ok(())
+}
+
+/// For tests that point `$XDG_CACHE_HOME` elsewhere: one at a time.
+#[cfg(test)]
+pub(crate) fn cache_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Where Mud Hut keeps downloads (`$XDG_CACHE_HOME/mudhut`).
@@ -1046,6 +1071,12 @@ struct Validation {
 /// (size-matched files skipped). Emits progress only: callers emit their own terminal
 /// `result` (this used to emit one per component, so an install printed several).
 pub fn fetch_packages(em: &Emitter, ledger: &Ledger, plan: &DownloadPlan, dest: &Path) -> Result<()> {
+    fetch_packages_of(em, ledger, plan, dest, 0, plan.total_bytes)
+}
+
+/// `fetch_packages` as one part of a larger download: `before` bytes came earlier, and the progress
+/// counts up to `total`.
+pub(crate) fn fetch_packages_of(em: &Emitter, ledger: &Ledger, plan: &DownloadPlan, dest: &Path, before: u64, total: u64) -> Result<()> {
     fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
     let cdn = ledger.endpoints.cdn_base.trim_end_matches('/');
     let agent = crate::net::download_client();
@@ -1053,9 +1084,8 @@ pub fn fetch_packages(em: &Emitter, ledger: &Ledger, plan: &DownloadPlan, dest: 
         em.note(n);
     }
 
-    let total = plan.total_bytes;
     let n = plan.packages.len();
-    let mut done = 0u64;
+    let mut done = before;
     let mut meter = Meter::new("download");
 
     for (i, p) in plan.packages.iter().enumerate() {
@@ -1136,7 +1166,9 @@ pub fn fetch_packages(em: &Emitter, ledger: &Ledger, plan: &DownloadPlan, dest: 
         }
     }
 
-    em.progress("download", 100, "downloaded + verified");
+    if before + plan.total_bytes >= total {
+        em.progress("download", 100, "downloaded + verified");
+    }
     Ok(())
 }
 
@@ -1404,7 +1436,7 @@ fn verify_file(path: &Path, v: &Validation) -> Result<()> {
 }
 
 /// Reflink when the filesystem can (btrfs/XFS: instant, no space), else copy; via a .part file.
-fn clone_or_copy(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     let tmp = dst.with_extension("part");
     {
@@ -1816,7 +1848,7 @@ mod source_tests {
     }
 
     fn run_stage(raw: &str, d: &Path, src: &Path) -> Result<BTreeMap<String, PathBuf>> {
-        stage(&Emitter::new(true), &ledger(), &plan_of(raw), raw, &[], &d.join("cache"), Some(src), &mut Default::default())
+        stage(&Emitter::new(true), &ledger(), &plan_of(raw), raw, &[], &d.join("cache"), Some(src), &mut Default::default(), &mut Default::default())
     }
 
     #[test]
@@ -1835,6 +1867,57 @@ mod source_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// The app's download works and its speech-to-text pack's does not (404): the install goes on, and
+    /// the count runs to the size of both.
+    #[test]
+    fn a_pack_that_cannot_be_downloaded_does_not_stop_the_install() {
+        let _env = cache_env_lock();
+        let d = dir("pack");
+        std::env::set_var("XDG_CACHE_HOME", d.join("cache"));
+        let raw = serde_json::json!({
+            "Name": "Premiere Pro", "SAPCode": "PPRO", "ProductVersion": "27.0.0.88", "BaseVersion": "27.0",
+            "Packages": {"Package": [{"Type": "core", "PackageName": "Core", "DownloadSize": 300, "Path": "/PPRO/Core.zip"},
+                                     {"PackageName": "Core-esl_lp_en", "DownloadSize": 100, "Path": "/PPRO/en.zip"}]},
+            "Modules": {"Module": [{"Id": "PPRO-esl_lp_en", "DisplayName": "Speech to Text Language Pack (English)", "DeploymentType": "Deferred",
+                                    "ReferencePackages": {"ReferencePackage": ["Core-esl_lp_en"]}}]},
+        }).to_string();
+        let m: Manifest = serde_json::from_str(&raw).unwrap();
+        let plan = plan_of(&raw);
+        let build = Build { app_id: "premiere".into(), sap: "PPRO".into(), feed_version: "27.0".into(), product_version: "27.0.0.88".into(),
+                            platform: "win64".into(), build_guid: "g".into(), verified: None, newest: None };
+        let cat = crate::catalog::find("premiere").unwrap();
+        let cache = d.join("cache/mudhut");
+        put(&products_in(&cache, &plan), "PPRO", "27.0.0.88", 300); // the app is downloaded already
+        let run = |log: &str| {
+            let em = Emitter::new(true);
+            em.attach_log(&d.join(log)).unwrap();
+            let mut extra = crate::speechpacks::Extra::new(&cat, &d.join("p"), &build, &m, &plan, &Default::default()).unwrap();
+            assert_eq!(extra.bytes(), 100);
+            let roots = stage(&em, &ledger(), &plan, &raw, &[], &cache, None, &mut Default::default(), &mut extra).unwrap();
+            assert!(missing_payloads(&plan, &roots["PPRO"]).is_empty());
+            let mut r = serde_json::json!({"ok": true});
+            extra.report(&em, &mut r, false);
+            let ticks: Vec<(u64, u64)> = fs::read_to_string(d.join(log)).unwrap().lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter_map(|v| Some((v["bytes_done"].as_u64()?, v["bytes_total"].as_u64()?)))
+                .collect();
+            (extra, r, ticks)
+        };
+        let (extra, r, ticks) = run("fails");
+        assert!(extra.is_empty());
+        assert!(r["warning"].as_str().unwrap().contains("its download failed"), "{r}");
+        assert_eq!(ticks, vec![(300, 400)]);
+        // With the pack there as well.
+        let speech = cache.join("PPRO-27.0.0.88-win64-speech/products/PPRO");
+        fs::create_dir_all(&speech).unwrap();
+        fs::write(speech.join("en.zip"), [1u8; 100]).unwrap();
+        let (extra, r, ticks) = run("works");
+        assert!(!extra.is_empty() && r.get("warning").is_none());
+        assert_eq!(ticks, vec![(300, 400), (400, 400)]);
+        std::env::remove_var("XDG_CACHE_HOME");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_first_of_two_jobs_to_finish_leaves_the_others_packages() {
         let d = dir("two");
@@ -1845,7 +1928,7 @@ mod source_tests {
         let (em, l) = (Emitter::new(true), ledger());
         let job = || {
             let mut in_use = crate::cacheuse::InUse::default();
-            let roots = stage(&em, &l, &plan, &raw, &[], &cache, None, &mut in_use).unwrap();
+            let roots = stage(&em, &l, &plan, &raw, &[], &cache, None, &mut in_use, &mut Default::default()).unwrap();
             (roots["PHSP"].clone(), in_use)
         };
         let ((_, a), (staged, b)) = (job(), job());
