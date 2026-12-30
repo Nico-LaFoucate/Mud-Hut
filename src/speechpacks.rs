@@ -781,6 +781,13 @@ pub fn none_here(prefix: &Path, id: &str, base: &str, recorded: &[String]) -> bo
     !recorded.iter().any(|m| lang_of(m).is_some()) && folders(prefix, id, base).is_empty()
 }
 
+/// The English pack of an installed build, from Adobe's manifest when it is already here (an update just
+/// fetched it). None without it: a hint is not worth a request.
+fn english_of(a: &crate::inventory::InstalledApp) -> Option<Pack> {
+    let (m, _) = crate::feedcache::kept_manifest(a.build_guid.as_deref()?)?;
+    packs_in(&m).into_iter().find(|p| p.lang == "en")
+}
+
 /// For the end of `mudhut update`: every installed Premiere Pro (of the apps `ids`) without any pack, and
 /// how to add the English one. Nothing is downloaded by itself.
 pub fn without_pack(prefix: &Path, apps: &[crate::inventory::InstalledApp], ids: &[String]) -> Vec<Value> {
@@ -791,8 +798,12 @@ pub fn without_pack(prefix: &Path, apps: &[crate::inventory::InstalledApp], ids:
             let version = a.year.map(|y| y.to_string()).or_else(|| a.version.clone()).unwrap_or_default();
             let command = add_command(prefix, &a.id, &version, &["en".to_string()]);
             let name = format!("{} {version}", a.name);
+            let english = english_of(a);
+            let gb = english.as_ref().map(|p| p.download_bytes).filter(|b| *b > 0).unwrap_or(900_000_000) as f64 / 1e9;
             json!({"app": a.id, "version": a.version, "year": a.year, "command": command,
-                   "message": format!("{name} has no Speech to Text pack, so it cannot transcribe. Add English (about 0.9 GB) with: {command}")})
+                   "lang": "en", "name": "English",
+                   "download_bytes": english.as_ref().map(|p| p.download_bytes), "installed_bytes": english.as_ref().map(|p| p.installed_bytes),
+                   "message": format!("{name} has no Speech to Text pack, so it cannot transcribe. Add English (about {gb:.1} GB) with: {command}")})
         })
         .collect()
 }
@@ -837,6 +848,9 @@ pub struct Extra {
     added: Vec<Pack>,
     left: Vec<Pack>,
     why: String,
+    /// `why` as a machine code, for Collider: "network", "download-failed", "disk-full", "install-failed",
+    /// "offline-package" or "not-installed-with-app".
+    code: &'static str,
     /// Adobe has no English pack for this version.
     no_english: bool,
     /// `--method offline`: the packs are in this package.
@@ -910,17 +924,18 @@ impl Extra {
     }
 
     /// Go on without the packs that are not in yet.
-    pub fn leave_out(&mut self, why: &str) {
+    pub fn leave_out(&mut self, code: &'static str, why: &str) {
         if !self.packs.is_empty() {
             self.left.append(&mut self.packs);
             self.why = why.to_string();
+            self.code = code;
         }
     }
 
     /// `--method offline` downloads nothing: only the packs that are in the package `products`.
     pub fn only_from(&mut self, products: &Path) {
         if self.plan().is_some_and(|p| !crate::download::missing_payloads(&p, products).is_empty()) {
-            self.leave_out("it is not in this offline package");
+            self.leave_out("offline-package", "it is not in this offline package");
         }
         self.from = Some(products.to_path_buf());
     }
@@ -936,7 +951,7 @@ impl Extra {
         };
         if let Err(e) = run() {
             em.note(&format!("the Speech to Text download failed; going on without it ({e:#})"));
-            self.leave_out(&format!("its download failed ({e:#})"));
+            self.leave_out(crate::net::failure_code(&e), &format!("its download failed ({e:#})"));
         }
     }
 
@@ -950,8 +965,9 @@ impl Extra {
         if let Err(e) = &result {
             em.note(&format!("Adobe's installer did not add the Speech to Text pack: {e:#}"));
         }
+        let full = result.as_ref().is_err_and(|e| crate::net::failure_code(e) == "disk-full");
         let why = result.err().map(|e| format!("{e:#}")).unwrap_or_else(|| "it is not in Adobe's record".into());
-        self.leave_out(&format!("Adobe's installer did not add it ({})", why.lines().next().unwrap_or_default()));
+        self.leave_out(if full { "disk-full" } else { "install-failed" }, &format!("Adobe's installer did not add it ({})", why.lines().next().unwrap_or_default()));
         // A damaged package would fail the same way again, so it does not stay either.
         if !self.keep_download {
             std::mem::take(&mut self.in_use).remove(em, &[]);
@@ -1021,7 +1037,11 @@ impl Extra {
         r[if dry_run { "would_add" } else { "added" }] = list(if dry_run { &self.packs } else { &self.added });
         if !self.left.is_empty() {
             r["reason"] = json!(self.why);
+            r["reason_code"] = json!(self.code);
             r["command"] = json!(self.command());
+        } else if self.no_english {
+            r["reason"] = json!("Adobe does not offer English for this version");
+            r["reason_code"] = json!("not-offered");
         }
         result["speech_packs"] = r;
         if let Some(w) = self.warning(dry_run) {
@@ -1049,8 +1069,7 @@ mod tests {
     }
 
     /// Premiere Pro 27.0.0.88, trimmed: Adobe's own ids, names and sizes.
-    fn manifest() -> Manifest {
-        serde_json::from_str(r#"{
+    const MANIFEST: &str = r#"{
           "Name":"Premiere Pro","SAPCode":"PPRO","ProductVersion":"27.0.0.88","BaseVersion":"27.0",
           "Packages":{"Package":[
             {"Type":"core","PackageName":"AdobePremierePro27AllTrial","DownloadSize":2500000000,"Path":"/a/core.zip"},
@@ -1070,7 +1089,9 @@ mod tests {
             {"Id":"PPRO-ObjectMask","DisplayName":"Object Mask","DeploymentType":"Deferred","ReferencePackages":{"ReferencePackage":["AdobePremierePro27AllTrial-ObjectMask"]}}
           ]},
           "Dependencies":{"Dependency":[{"SAPCode":"CCXP","BaseVersion":"2.2.1"}]}
-        }"#).unwrap()
+        }"#;
+    fn manifest() -> Manifest {
+        serde_json::from_str(MANIFEST).unwrap()
     }
 
     fn app(id: &str, build: &str, year: &str, modules: &str) -> Installed {
@@ -1308,6 +1329,7 @@ mod tests {
         let mut r = json!({"ok": true});
         x.report(&Emitter::new(true), &mut r, false);
         assert!(r["warning"].as_str().unwrap().contains("not enough free disk space"), "{r}");
+        assert_eq!(r["speech_packs"]["reason_code"], "disk-full");
         std::env::remove_var("XDG_CACHE_HOME");
         let _ = std::fs::remove_dir_all(&prefix);
     }
@@ -1326,11 +1348,12 @@ mod tests {
     #[test]
     fn a_missing_pack_is_a_warning_with_the_command() {
         let (_, mut x) = extra_of("premiere", Path::new("/home/a b/pr"), &manifest(), &opts(&["pt"], false)).unwrap();
-        x.leave_out("its download failed (timed out)");
+        x.leave_out("network", "its download failed (timed out)");
         let mut r = json!({"ok": true});
         x.report(&Emitter::new(true), &mut r, false);
         let command = "mudhut speech-packs add en pt --app premiere --version 27 --prefix '/home/a b/pr'";
         assert_eq!(r["speech_packs"]["command"], command);
+        assert_eq!((&r["speech_packs"]["reason"], &r["speech_packs"]["reason_code"]), (&json!("its download failed (timed out)"), &json!("network")));
         assert_eq!(r["speech_packs"]["added"], json!([]));
         assert_eq!(r["speech_packs"]["not_added"].as_array().unwrap().len(), 2);
         let w = r["warning"].as_str().unwrap();
@@ -1347,6 +1370,7 @@ mod tests {
         let mut r = json!({"ok": true});
         x.report(&Emitter::new(true), &mut r, false);
         assert!(r["warning"].as_str().unwrap().contains("Adobe has no English Speech to Text pack for Premiere Pro 27.0"), "{r}");
+        assert_eq!((&r["speech_packs"]["reason_code"], &r["speech_packs"]["not_added"]), (&json!("not-offered"), &json!([])));
         assert!(r["warning"].as_str().unwrap().ends_with("mudhut speech-packs --app premiere --version 27 --prefix /p"));
         let mut r = json!({"ok": true});
         extra_of("premiere", Path::new("/p"), &m, &opts(&[], true)).unwrap().1.report(&Emitter::new(true), &mut r, false);
@@ -1358,7 +1382,7 @@ mod tests {
         let dir = scratch("offline");
         let (plan, mut x) = extra_of("premiere", Path::new("/p"), &manifest(), &opts(&[], false)).unwrap();
         x.only_from(&dir);
-        assert!(x.is_empty() && x.why.contains("offline package"));
+        assert!(x.is_empty() && x.why.contains("offline package") && x.code == "offline-package");
         let (_, mut x) = extra_of("premiere", Path::new("/p"), &manifest(), &opts(&[], false)).unwrap();
         std::fs::create_dir_all(dir.join(&plan.sap)).unwrap();
         std::fs::File::create(dir.join(&plan.sap).join("en.zip")).unwrap().set_len(910300676).unwrap();
@@ -1396,9 +1420,19 @@ mod tests {
     fn a_premiere_without_any_pack_is_told_how_to_add_one() {
         let ids = ["premiere".to_string()];
         let hints = |prefix: &Path, ids: &[String]| without_pack(prefix, &crate::inventory::inventory(&prefix.display().to_string()).unwrap().apps, ids);
+        let _env = crate::download::cache_env_lock();
         let prefix = premiere_prefix("hint", "PPRO-ObjectMask");
+        std::env::set_var("XDG_CACHE_HOME", prefix.join("cache"));
         let h = hints(&prefix, &ids);
         assert_eq!(h.len(), 1);
+        assert_eq!((&h[0]["lang"], &h[0]["name"], &h[0]["download_bytes"]), (&json!("en"), &json!("English"), &Value::Null), "Adobe's manifest is not here");
+        let kept = prefix.join("cache/mudhut/manifests");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("guid-27_0_0_88.json"), MANIFEST).unwrap();
+        let h = hints(&prefix, &ids);
+        assert_eq!((&h[0]["download_bytes"], &h[0]["installed_bytes"]), (&json!(910300676u64), &json!(910242185u64)));
+        assert!(h[0]["message"].as_str().unwrap().contains("Add English (about 0.9 GB) with: mudhut speech-packs add en"));
+        std::env::remove_var("XDG_CACHE_HOME");
         assert_eq!(h[0]["command"], format!("mudhut speech-packs add en --app premiere --version 2027 --prefix {}", prefix.display()));
         assert!(hints(&prefix, &["photoshop".into()]).is_empty(), "only for the apps of this update");
         // A pack copied in by hand works too.

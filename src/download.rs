@@ -140,7 +140,7 @@ pub fn install(
         }
         // Installed before without a pack: nothing is downloaded by itself, only said.
         if crate::speechpacks::none_here(prefix, cat.id, &plan.base_version, &recorded) {
-            extra.leave_out("it was not installed with the app");
+            extra.leave_out("not-installed-with-app", "it was not installed with the app");
             extra.report(em, &mut result, false);
         }
         if em.is_json() {
@@ -662,7 +662,7 @@ pub(crate) fn check_space_with(prefix: &Path, cache: Option<&Path>, plan: &Downl
     if extra.is_empty() || check_space(prefix, cache, plan).is_err() {
         return Err(e);
     }
-    extra.leave_out("there is not enough free disk space for it");
+    extra.leave_out("disk-full", "there is not enough free disk space for it");
     Ok(())
 }
 

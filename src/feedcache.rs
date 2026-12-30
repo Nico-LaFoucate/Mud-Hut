@@ -174,23 +174,29 @@ pub fn feed(ledger: &Ledger, platform: &str, max_age: Duration, mode: Mode) -> F
     }
 }
 
+fn manifest_path(guid: &str) -> Option<PathBuf> {
+    Some(cache_dir()?.join("manifests").join(format!("{}.json", guid.replace(['/', '.'], "_"))))
+}
+
+/// The manifest of one build when it was fetched before. No request.
+pub fn kept_manifest(guid: &str) -> Option<(crate::feed::Manifest, String)> {
+    let raw = std::fs::read_to_string(manifest_path(guid)?).ok()?;
+    Some((serde_json::from_str(&raw).ok()?, raw))
+}
+
 /// The manifest (`Application.json`) of one build: from the forever cache, else (not offline)
 /// one short fetch. None when unavailable; the caller then reports no download size.
 pub fn manifest(ledger: &Ledger, guid: &str, offline: bool) -> Option<(crate::feed::Manifest, String)> {
-    let dir = cache_dir()?.join("manifests");
-    let path = dir.join(format!("{}.json", guid.replace(['/', '.'], "_")));
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(m) = serde_json::from_str(&raw) {
-            return Some((m, raw));
-        }
-    }
-    if offline {
-        return None;
+    let kept = kept_manifest(guid);
+    if kept.is_some() || offline {
+        return kept;
     }
     let raw = get(&ledger.endpoints.application_manifest, &ledger.honest_headers(), Some(guid)).ok()?;
     let m: crate::feed::Manifest = serde_json::from_str(&raw).ok()?;
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&path, &raw);
+    if let Some(path) = manifest_path(guid) {
+        let _ = path.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&path, &raw);
+    }
     Some((m, raw))
 }
 

@@ -85,10 +85,12 @@ each yearly version. The packs come from Adobe for exactly the build you have; A
 them once your Adobe apps are closed. `--speech-packs` installs all 16 (about 14.5 GB).
 
 If the pack cannot be downloaded or installed, or does not fit on the disk, Premiere Pro is installed
-without it, and Mud Hut says so and shows the command that adds it later. Updates keep the packs you
-have and never add one: `mudhut update` only tells you when Premiere Pro has none. Rolling back an
-update puts the earlier packs back (one you added after the update goes away with it), and
-`mudhut remove premiere` removes them.
+without it, and Mud Hut says so and shows the command that adds it later. With `--json`,
+`speech_packs.reason_code` says why: `network`, `download-failed`, `disk-full`, `install-failed`,
+`offline-package`, `not-offered` or `not-installed-with-app`. Updates keep the packs you have and
+never add one: `mudhut update` only tells you when Premiere Pro has none. Rolling back an update puts
+the earlier packs back (one you added after the update goes away with it), and `mudhut remove
+premiere` removes them.
 
 `--method offline` downloads nothing, so it installs the pack only when your package contains it.
 `mudhut download premiere` fetches the English pack too (`--no-speech-pack` leaves it out).

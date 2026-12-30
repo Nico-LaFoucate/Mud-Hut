@@ -185,6 +185,25 @@ pub fn transient(e: &anyhow::Error) -> bool {
     false
 }
 
+/// The machine code for a download that failed: "disk-full", "network" (no answer from Adobe, or the
+/// connection broke), else "download-failed" (Adobe refused it, or the file was damaged).
+pub fn failure_code(e: &anyhow::Error) -> &'static str {
+    if crate::failure::find(e).is_some_and(|f| f.code == "disk-space") {
+        return "disk-full";
+    }
+    for cause in e.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == ErrorKind::StorageFull {
+                return "disk-full";
+            }
+        }
+        if let Some(ureq::Error::Status(..)) = cause.downcast_ref::<ureq::Error>() {
+            return "download-failed";
+        }
+    }
+    if transient(e) { "network" } else { "download-failed" }
+}
+
 /// Run `f` until it succeeds, fails for good, or has had ATTEMPTS tries. `note` hears each retry.
 pub fn retry<T>(what: &str, mut note: impl FnMut(&str), mut f: impl FnMut() -> Result<T>) -> Result<T> {
     let mut wait = 2;
@@ -228,6 +247,20 @@ mod tests {
         assert!(transient(&reset.unwrap_err()));
         let full: Result<()> = Err(std::io::Error::from_raw_os_error(28)).context("writing to disk");
         assert!(!transient(&full.unwrap_err()));
+    }
+
+    #[test]
+    fn a_failed_download_has_a_code() {
+        let io = |e: std::io::Error| anyhow::Error::new(e).context("downloading AdobePremierePro27AllTrial-esl_lp_en");
+        assert_eq!(failure_code(&io(std::io::Error::from_raw_os_error(28))), "disk-full");
+        assert_eq!(failure_code(&anyhow::Error::new(crate::failure::Failure::new("disk-space", 6, "full")).context("x")), "disk-full");
+        assert_eq!(failure_code(&io(ErrorKind::ConnectionReset.into())), "network");
+        let dns = ureq::AgentBuilder::new().build().get("http://127.0.0.1:1/x").call().unwrap_err();
+        assert_eq!(failure_code(&anyhow::Error::new(dns).context("GET")), "network");
+        assert_eq!(failure_code(&status(404)), "download-failed");
+        assert_eq!(failure_code(&status(503)), "download-failed", "Adobe answered");
+        assert_eq!(failure_code(&anyhow::anyhow!("segment 3 hash mismatch")), "download-failed");
+        assert_eq!(failure_code(&io(ErrorKind::PermissionDenied.into())), "download-failed");
     }
 
     fn env(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
