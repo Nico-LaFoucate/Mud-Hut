@@ -620,7 +620,8 @@ fn cmd_add(em: &Emitter, o: &Opts) -> Result<()> {
             in_use.remove(em, &[]);
         }
         let again = if o.keep_download { "The download was kept." } else { "Try again; the pack is downloaded anew." };
-        return Err(Failure::new(code, EX_FAIL, format!("{what} {again}\n{e:#}"))
+        let e = if o.keep_download { format!("{e:#}") } else { crate::hdpim::told_deleted(&e) };
+        return Err(Failure::new(code, EX_FAIL, format!("{what} {again}\n{e}"))
             .with("prefix_changed", !added.is_empty())
             .with("added", json!(added))
             .into());
@@ -962,15 +963,20 @@ impl Extra {
         let (added, rest) = std::mem::take(&mut self.packs).into_iter().partition(|p| now.contains(&p.module));
         (self.added, self.packs) = (added, rest);
         if let Err(e) = &result {
-            em.note(&format!("Adobe's installer did not add the Speech to Text pack: {e:#}"));
+            em.note(&format!("Adobe's installer did not add the Speech to Text pack: {}", self.told(e)));
         }
         let full = result.as_ref().is_err_and(|e| crate::net::failure_code(e) == "disk-full");
-        let why = result.err().map(|e| format!("{e:#}")).unwrap_or_else(|| "it is not in Adobe's record".into());
+        let why = result.err().map(|e| self.told(&e)).unwrap_or_else(|| "it is not in Adobe's record".into());
         self.leave_out(if full { "disk-full" } else { "install-failed" }, &format!("Adobe's installer did not add it ({})", why.lines().next().unwrap_or_default()));
         // A damaged package would fail the same way again, so it does not stay either.
         if !self.keep_download {
             std::mem::take(&mut self.in_use).remove(em, &[]);
         }
+    }
+
+    /// A failed pack's download is deleted, unless it is to be kept.
+    fn told(&self, e: &anyhow::Error) -> String {
+        if self.keep_download { format!("{e:#}") } else { crate::hdpim::told_deleted(e) }
     }
 
     fn try_install(&mut self, em: &Emitter, cfg: &crate::hdpim::Config, prefix: &Path, plan: &crate::feed::DownloadPlan) -> Result<()> {

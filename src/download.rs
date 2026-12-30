@@ -135,6 +135,7 @@ pub fn install(
         let mut result = serde_json::json!({
             "ok": true, "already_installed": true, "method": "download", "app": cat.id,
             "product_version": plan.product_version, "prefix": prefix.display().to_string(),
+            "versions": offers_here(prefix, &plan.sap, &build.offers),
         });
         // The app went in and the provision after it did not finish: that part is done now.
         if !dry_run && prefix.join(crate::install::PROVISION_INCOMPLETE).exists() {
@@ -173,7 +174,7 @@ pub fn install(
             let mut result = serde_json::json!({
                 "ok": true, "dry_run": true, "method": "download", "app": cat.id,
                 "product_version": plan.product_version, "base_version": plan.base_version,
-                "label": crate::version::label(&plan.product_version), "versions": build.offers,
+                "label": crate::version::label(&plan.product_version), "versions": offers_here(prefix, &plan.sap, &build.offers),
                 // Legacy, for a Collider up to 0.1.26: "tested, and there is no newer one" is what makes
                 // it install this build without a question.
                 "verified": true, "newest": null, "newest_label": null,
@@ -634,11 +635,27 @@ pub(crate) fn write_application_json(products: &Path, sap: &str, raw: &str) -> R
 /// Adobe's own record (`hdpim.db`) has exactly this build of the app, and its program is on disk.
 fn already_installed(prefix: &Path, plan: &DownloadPlan) -> bool {
     let Ok(Some(db)) = crate::hdpimdb::Db::read(prefix) else { return false };
-    let Some(p) = db.product(&plan.sap, &plan.base_version) else { return false };
-    if !p.build().is_some_and(|b| crate::version::eq(b, &plan.product_version)) {
-        return false;
-    }
-    p.app_launch().and_then(|w| crate::hdpimdb::win_to_prefix(prefix, &w)).is_some_and(|f| f.is_file())
+    db.product(&plan.sap, &plan.base_version).is_some_and(|p| is_build_here(prefix, p, &plan.product_version))
+}
+
+fn is_build_here(prefix: &Path, p: &crate::hdpimdb::Product, build: &str) -> bool {
+    p.build().is_some_and(|b| crate::version::eq(b, build))
+        && p.app_launch().and_then(|w| crate::hdpimdb::win_to_prefix(prefix, &w)).is_some_and(|f| f.is_file())
+}
+
+/// The versions Adobe offers, each with `installed`: exactly this build is in the prefix, finished. While
+/// the setup after an install is still to be done, none counts: installing again finishes that.
+fn offers_here(prefix: &Path, sap: &str, offers: &[crate::feed::Offer]) -> serde_json::Value {
+    let db = if prefix.join(crate::install::PROVISION_INCOMPLETE).exists() { None } else { crate::hdpimdb::Db::read(prefix).ok().flatten() };
+    let here = |build: &str| db.as_ref().is_some_and(|db| db.products_for(sap).into_iter().any(|p| is_build_here(prefix, p, build)));
+    offers
+        .iter()
+        .map(|o| {
+            let mut v = serde_json::json!(o);
+            v["installed"] = here(&o.build).into();
+            v
+        })
+        .collect()
 }
 
 /// The nearest existing directory at or above `p` (the download cache may not exist yet).
@@ -1639,6 +1656,15 @@ mod install_checks {
         assert!(already_installed(&dir, &plan("26.3.0.93", 1)));
         assert!(!already_installed(&dir, &plan("26.3.1.1", 1)), "another build is a real install");
         assert!(!already_installed(&dir.join("nothing-here"), &plan("26.3.0.93", 1)));
+
+        // The version list says which one that is.
+        let offer = |major, build: &str| crate::feed::Offer { major, build: build.into(), label: crate::version::label(build), blocked_reason: None };
+        let offers = [offer(27, "27.0.1.7"), offer(26, "26.3.0.93")];
+        let here = |p: &Path| offers_here(p, "PPRO", &offers).as_array().unwrap().iter().map(|v| v["installed"].as_bool().unwrap()).collect::<Vec<_>>();
+        assert_eq!((here(&dir), here(&dir.join("nothing-here"))), (vec![false, true], vec![false, false]));
+        assert_eq!(offers_here(&dir, "PPRO", &offers)[1], serde_json::json!({"major": 26, "build": "26.3.0.93", "label": "26.3", "blocked_reason": null, "installed": true}));
+        std::fs::write(dir.join(crate::install::PROVISION_INCOMPLETE), "").unwrap();
+        assert_eq!(here(&dir), [false, false], "installing again finishes it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

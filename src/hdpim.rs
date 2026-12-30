@@ -721,6 +721,15 @@ pub(crate) fn seed_runtime(em: &Emitter, cfg: &Config, prefix: &Path) -> Result<
 const HOST_DLL_OVERRIDES: &str =
     "mshtml=d;winemenubuilder.exe=d;dxgi,d3d11,d3d10core,d3d9,d3d12,d3d12core=b";
 
+/// The advice about a damaged package. A failed app install or update keeps its download, so a second
+/// try would use the same file again.
+const DELETE_IT: &str = " Delete the download and try again.";
+
+/// `e` as told once Mud Hut has deleted the download itself.
+pub fn told_deleted(e: &anyhow::Error) -> String {
+    format!("{e:#}").replace(DELETE_IT, "")
+}
+
 /// HDPIM's workflow error codes in plain words (from HDPIM 6.5.0.348's own log strings next to
 /// each code, and the lab runs). `op` matters for 130, which means different things.
 pub fn workflow_error_meaning(code: u32, op: Op) -> String {
@@ -730,9 +739,7 @@ pub fn workflow_error_meaning(code: u32, op: Op) -> String {
         106 => "Adobe's installer could not read or write one of its own records in this prefix.".into(),
         107 => "The download folder is missing Adobe's description of the app (Application.json).".into(),
         108 => "Another Adobe installer is already running in this prefix.".into(),
-        127 | 162 => "A downloaded package could not be unpacked or did not pass Adobe's check. \
-                      Delete the download and try again."
-            .into(),
+        127 | 162 => format!("A downloaded package could not be unpacked or did not pass Adobe's check.{DELETE_IT}"),
         130 => match op {
             Op::Uninstall => "Adobe's record lists nothing matching to remove, or another installed app \
                               still uses it."
@@ -1360,6 +1367,9 @@ mod tests {
         let m = workflow_error_meaning(130, Op::Install);
         assert!(m.contains("already installed") && !m.contains("will not install"), "{m}");
         assert!(workflow_error_meaning(107, Op::Update).contains("Application.json"));
+        let m = workflow_error_meaning(127, Op::Install);
+        assert!(m.ends_with("Adobe's check. Delete the download and try again."), "{m}");
+        assert_eq!(told_deleted(&anyhow::anyhow!("{m} (HDPIM task error 127)")), "A downloaded package could not be unpacked or did not pass Adobe's check. (HDPIM task error 127)");
         assert!(workflow_error_meaning(999, Op::Install).contains("999"));
     }
 
