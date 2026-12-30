@@ -984,7 +984,9 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     }
     // A Premiere Pro from before installs brought the English speech-to-text pack: say how to add it.
     let ids: Vec<String> = wanted.iter().filter(|_| ok).map(|a| a.id.clone()).collect();
-    let no_pack = crate::inventory::inventory(&prefix_s).map(|i| crate::speechpacks::without_pack(prefix, &i.apps, &ids)).unwrap_or_default();
+    let no_pack = crate::inventory::inventory(&prefix_s)
+        .map(|i| crate::speechpacks::without_pack(prefix, &of_this_run(i.apps, &wanted), &ids))
+        .unwrap_or_default();
     if !em.is_json() {
         for m in no_pack.iter().filter_map(|h| h["message"].as_str()) {
             outln!("{m}");
@@ -1003,6 +1005,11 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         std::process::exit(exit as i32);
     }
     Ok(())
+}
+
+/// The installs this run was about: `update premiere --to 27.0.1.7` says nothing about the 2026 one beside it.
+fn of_this_run(now: Vec<InstalledApp>, wanted: &[&InstalledApp]) -> Vec<InstalledApp> {
+    now.into_iter().filter(|a| wanted.iter().any(|w| w.id == a.id && w.dir == a.dir)).collect()
 }
 
 /// Record an app's outcome and announce it at once as its `app_result` event.
@@ -1189,6 +1196,15 @@ mod tests {
             codex: None, base: None, build_guid: None, managed_by: Managed::Hdpim, consistent: true,
             sources: Default::default(), packages: Default::default(), modules: vec![], language: None, notes: vec![],
         }
+    }
+
+    #[test]
+    fn the_result_is_about_the_versions_this_run_took() {
+        let (old, new) = (installed("premiere", 2026, "26.5.2.5"), installed("premiere", 2027, "27.0.0.88"));
+        let updated = installed("premiere", 2027, "27.0.1.7");
+        let left = of_this_run(vec![old.clone(), updated.clone()], &[&new]);
+        assert_eq!(left.iter().map(|a| a.version.as_deref().unwrap()).collect::<Vec<_>>(), ["27.0.1.7"]);
+        assert_eq!(of_this_run(vec![old.clone(), updated], &[&old, &new]).len(), 2);
     }
 
     #[test]
