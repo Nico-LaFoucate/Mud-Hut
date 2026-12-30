@@ -1,22 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The verified-builds list: which Adobe builds Neutron has checked ("holding Adobe updates until
-//! they're verified"). `ledger/verified.json`, signed with Ed25519 in minisign's format
-//! (`verified.json.minisig`); the public key (`ledger/verified.pub`) is compiled in.
+//! The builds list: which Adobe builds have a known problem on Neutron (`blocked`), which need a
+//! newer runtime (`min_runtime`), and which Creative Cloud package to install with (`accc`).
+//! `ledger/verified.json`, signed with Ed25519 in minisign's format (`verified.json.minisig`); the
+//! public key (`ledger/verified.pub`) is compiled in.
+//!
+//! Users get Adobe's newest build, with no word about whether Neutron tested it (the owner's
+//! decision, 2026-12-29; it replaces the "hold" policy of C70 and C110). The list is the emergency
+//! stop: a blocked build is skipped, and the newest one that is not blocked is taken. Its
+//! `verified` entries no longer decide which build is offered; only their `min_runtime` counts.
 //!
 //! Load order, highest serial wins among the lists whose signature checks out:
 //! the network copy (`$MUDHUT_VERIFIED_URL`, else the published raw GitHub file; one short try,
 //! skipped offline), the cached copy (`$XDG_CACHE_HOME/mudhut/verified.json`), and the copy
 //! compiled into this binary (the floor). A list with a bad or missing signature, or with a lower
-//! serial than one already seen, is never used: it can neither mark a build verified nor lift a
-//! block. Nothing ever "fails open" to treating every build as verified; an unverified build is
-//! offered as unverified, and the user may still choose it.
+//! serial than one already seen, is never used: it can neither block a build nor lift a block.
+//!
+//! A runtime a build needs is also needed by every later build of the same base version, so a new
+//! Adobe release needs no entry of its own. It is written per base (`min_runtime`), per build
+//! (`runtimes`), or in a `verified` entry.
 //!
 //! Format:
 //! ```json
-//! {"schema":1,"serial":3,"updated":"…","draft":false,"default_policy":"hold",
+//! {"schema":1,"serial":3,"updated":"…","draft":false,
 //!  "accc":{"version":"6.11.0.478.6","url":"https://ccmdls.adobe.com/…/ACCCx6_11_0_478_6.zip","md5":"…"},
 //!  "apps":{"PHSP":{"27.0":{"verified":[{"build":"27.11.0.26","build_guid":"…","min_runtime":"11.10-130",
 //!                                        "date":"2026-10-16","source":"…"}],
+//!                         "min_runtime":"11.10-130",
+//!                         "runtimes":[{"build":"27.12.0.9","min_runtime":"11.10-206"}],
 //!                         "blocked":[{"build":"27.12.0.3","reason":"…","issue":"…"}]}}}}
 //! ```
 
@@ -53,6 +63,13 @@ pub struct Blocked {
     pub issue: Option<String>,
 }
 
+impl Blocked {
+    /// The reason as a sentence, also when the list gives none.
+    pub fn why(&self) -> &str {
+        if self.reason.trim().is_empty() { "It does not work yet." } else { self.reason.trim() }
+    }
+}
+
 /// The Creative Cloud package (ACCCx) Mud Hut installs with: Adobe's installer engine and desktop
 /// components. Named here so a newer one, once clean-room tested, reaches every Mud Hut without a
 /// Mud Hut release (his call, 2026-10-25); `download::accc_pin` falls back to the one compiled in.
@@ -74,6 +91,18 @@ pub struct Base {
     pub verified: Vec<Entry>,
     #[serde(default)]
     pub blocked: Vec<Blocked>,
+    /// The oldest runtime for every build of this base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_runtime: Option<String>,
+    /// The oldest runtime from a build on. A Mud Hut older than this field ignores both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<Runtime>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Runtime {
+    pub build: String,
+    pub min_runtime: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,7 +133,7 @@ pub struct Loaded {
     pub source: String,
     pub serial: u64,
     /// "valid" for the list in use. ("invalid" only if even the bundled copy failed, a build bug;
-    /// then no build counts as verified.)
+    /// then nothing is blocked.)
     pub signature: String,
     pub draft: bool,
     /// A copy that was turned down, and why ("network: bad signature", "network: older serial").
@@ -213,15 +242,20 @@ impl List {
     fn base(&self, sap: &str, base: &str) -> Option<&Base> {
         self.apps.get(sap)?.iter().find(|(b, _)| crate::version::eq(b, base)).map(|(_, v)| v)
     }
-    pub fn verified(&self, sap: &str, base: &str, build: &str) -> Option<&Entry> {
-        self.base(sap, base)?.verified.iter().find(|e| crate::version::eq(&e.build, build))
-    }
-    /// Has Neutron verified any build of this app? The experimental apps have none.
-    pub fn covers(&self, sap: &str) -> bool {
-        self.apps.get(sap).is_some_and(|bases| bases.values().any(|b| !b.verified.is_empty()))
+    /// The oldest runtime `build` runs on, if the list names one: the highest of its base's and of
+    /// every entry for this build or an earlier one.
+    pub fn min_runtime(&self, sap: &str, base: &str, build: &str) -> Option<&str> {
+        let b = self.base(sap, base)?;
+        let from = |x: &str| crate::version::cmp(x, build) != std::cmp::Ordering::Greater;
+        let verified = b.verified.iter().filter(|e| from(&e.build)).filter_map(|e| e.min_runtime.as_deref());
+        let named = b.runtimes.iter().filter(|r| from(&r.build)).map(|r| r.min_runtime.as_str());
+        b.min_runtime.as_deref().into_iter().chain(verified).chain(named).reduce(|x, y| if crate::updates::runtime_at_least(x, y) { x } else { y })
     }
     pub fn blocked(&self, sap: &str, base: &str, build: &str) -> Option<&Blocked> {
         self.base(sap, base)?.blocked.iter().find(|e| crate::version::eq(&e.build, build))
+    }
+    pub fn blocks(&self, c: &crate::feed::Candidate) -> Option<&Blocked> {
+        self.blocked(&c.sap, &c.base(), &c.product_version)
     }
 }
 
@@ -233,7 +267,23 @@ mod tests {
     fn the_bundled_list_is_signed_by_the_compiled_in_key() {
         let l = check(BUNDLED.as_bytes(), BUNDLED_SIG).expect("bundled list must verify");
         assert!(l.serial >= 1);
-        assert!(l.verified("PHSP", "27.0", "27.11.0.26").is_some());
+        assert!(l.accc.is_some() && l.apps.contains_key("PHSP"));
+    }
+
+    #[test]
+    fn a_runtime_can_be_required_without_a_verified_entry() {
+        let l: List = serde_json::from_str(r#"{"schema":1,"serial":9,"apps":{
+            "PHSP":{"28.0":{"min_runtime":"11.10-200","runtimes":[{"build":"28.1.0.12","min_runtime":"11.10-240"}]}},
+            "LRCC":{"1.0":{"verified":[{"build":"9.6.202609231659"},{"build":"10.0.202610291525","min_runtime":"11.10-206"}]}}}}"#).unwrap();
+        assert_eq!(l.min_runtime("PHSP", "28.0", "28.0.0.20"), Some("11.10-200"), "the base's");
+        assert_eq!(l.min_runtime("PHSP", "28.0", "28.1.0.12"), Some("11.10-240"));
+        assert_eq!(l.min_runtime("PHSP", "28.0", "28.2.0.1"), Some("11.10-240"), "a later build needs it too");
+        assert_eq!(l.min_runtime("PHSP", "27.0", "27.11.0.26"), None);
+        // The entries written before this field.
+        assert_eq!(l.min_runtime("LRCC", "1.0", "9.6.202609231659"), None);
+        for new in ["10.0.202610291525", "10.0.1.202611180600", "10.1.202612041746"] {
+            assert_eq!(l.min_runtime("LRCC", "1.0", new), Some("11.10-206"), "{new}");
+        }
     }
 
     #[test]

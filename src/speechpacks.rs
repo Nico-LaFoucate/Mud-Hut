@@ -365,8 +365,7 @@ fn plan_add(i: &Installed, manifest: &Manifest, packs: &[Pack]) -> crate::feed::
         product_version: i.target.build.clone(),
         platform: i.platform(),
         build_guid: p.build_guid().unwrap_or_default().to_string(),
-        verified: None,
-        newest: None,
+        offers: vec![],
     };
     let mut modules = p.modules();
     modules.extend(packs.iter().map(|x| x.module.clone()).filter(|m| !p.modules().contains(m)));
@@ -1256,7 +1255,7 @@ mod tests {
     fn build(m: &Manifest) -> crate::feed::Build {
         crate::feed::Build {
             app_id: "premiere".into(), sap: m.sap_code.clone(), feed_version: "27.0".into(), product_version: m.product_version.clone(),
-            platform: "win64".into(), build_guid: "guid-27.0.0.88".into(), verified: None, newest: None,
+            platform: "win64".into(), build_guid: "guid-27.0.0.88".into(), offers: vec![],
         }
     }
 

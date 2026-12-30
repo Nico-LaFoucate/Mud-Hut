@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Sign Mud Hut's verified-builds list (maintainer tool, never shipped in the binary).
+"""Sign Mud Hut's builds list (maintainer tool, never shipped in the binary).
 
   sign_verified_list.py keygen <dir>                 # writes <dir>/verified-list.key (0600) + .pub
   sign_verified_list.py sign <secret.key> <file>     # writes <file>.minisig

@@ -40,7 +40,7 @@ mudhut install <app> --method download --prefix <dir> [--dry-run]
 mudhut install <app>  --method windows  --source <C:> --prefix <dir> [--dry-run]
 mudhut install --suite --method windows --source <C:> --prefix <dir>
 
-mudhut download <app> [--dest DIR] [--core-only] [--allow-unverified]   # fetch+verify the app's own packages (not an offline package)
+mudhut download <app> [--dest DIR] [--core-only]   # fetch+verify the app's own packages (not an offline package)
 mudhut accc                                         # fetch+verify Adobe's Creative Cloud package (ACCCx) now
 mudhut repair --prefix <dir>                        # record Adobe's desktop components in a prefix installed before 0.3.5
 mudhut ledger                                       # show the resolved Adobe endpoints/apps
@@ -48,7 +48,7 @@ mudhut ledger                                       # show the resolved Adobe en
 # Adobe app updates (Collider runs these for you):
 mudhut inventory --prefix <dir>                     # which Adobe apps a prefix holds, at which build
 mudhut check-updates --prefix <dir> | --all-prefixes   # newer builds Adobe offers (read-only, safe while apps are open)
-mudhut update --prefix <dir> <app>... | --all       # update in place within the yearly version [--to BUILD] [--allow-unverified] [--no-snapshot] [--dry-run]
+mudhut update --prefix <dir> <app>... | --all       # update in place within the yearly version [--to BUILD] [--no-snapshot] [--dry-run]
 mudhut rollback --prefix <dir> [--app <app>]        # put back the version an update replaced
 mudhut snapshots --prefix <dir>                     # list the rollback copies kept in a prefix
 mudhut remove <app> --prefix <dir> [--version <year>]   # remove an app with Adobe's own uninstaller; your settings stay [--dry-run]
@@ -185,9 +185,10 @@ must be closed first.
   Another Adobe app installed, removed or updated in the prefix since then stops the rollback, because all
   of them share one install record.
   `--no-snapshot` skips the copy to save disk space.
-- **Verified builds.** Neutron publishes a signed list of the Adobe builds it has verified
-  ([`ledger/verified.json`](ledger/verified.json)). Newer builds still show up, marked as not
-  yet verified, and need `--allow-unverified`.
+- **Newest version.** Installs and updates take Adobe's newest build. Neutron publishes a signed list
+  ([`ledger/verified.json`](ledger/verified.json)) of builds with a known problem and of the runtime a
+  build needs: a build with a known problem is skipped, and asking for it by name gives the reason. If
+  the installed build is on that list, `mudhut check-updates` shows the reason and how to go back.
 
 ## Installing
 
@@ -226,7 +227,7 @@ Everywhere Adobe accepts it, Mud Hut identifies itself honestly as `MudHut/<vers
 exception is Adobe's download CDN: it only serves app packages to Adobe's own installer, so
 package downloads use the User-Agent `Adobe Application Manager 2.0`.
 
-The list of verified builds comes from this repository on GitHub
+The list of builds with a known problem comes from this repository on GitHub
 (`raw.githubusercontent.com`), not from Adobe.
 
 ## Status

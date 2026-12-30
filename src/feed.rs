@@ -34,12 +34,9 @@ pub struct Build {
     pub product_version: String,
     pub platform: String,
     pub build_guid: String,
-    /// Whether the build is on Neutron's verified list (None when not looked up: a local package).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verified: Option<bool>,
-    /// Adobe's newest build of the app when it is not this one (what `--allow-unverified` takes).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub newest: Option<String>,
+    /// What Adobe offers of the app, for a choice of version (empty for a local package).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<Offer>,
 }
 
 /// The Adobe application manifest (JSON). Only the fields we use are declared;
@@ -222,9 +219,6 @@ pub struct PlanOpts {
     pub with_modules: Vec<String>,
     /// Modules that are installed already and must stay (an update keeps what the user has).
     pub keep_modules: Vec<String>,
-    /// With `major`: a build Neutron has not verified may be chosen (the user confirmed it).
-    /// Under the hold policy the newest VERIFIED build of that major is picked when there is one.
-    pub allow_unverified: bool,
     /// After installing a new major, remove one older version of the same app (HDPIM's own
     /// uninstall, user preferences kept): the one named, or with "" the newest older one.
     pub remove_previous: Option<String>,
@@ -295,8 +289,7 @@ impl Candidate {
             product_version: self.product_version.clone(),
             platform: self.platform.clone(),
             build_guid: self.build_guid.clone(),
-            verified: None,
-            newest: None,
+            offers: vec![],
         }
     }
 }
@@ -334,51 +327,44 @@ pub fn candidates_from_doc(doc: &roxmltree::Document, sap: &str, platform: &str)
     out
 }
 
-/// What `pick_candidate` chose.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Pick<'a> {
-    /// Install this build.
-    Build(&'a Candidate),
-    /// Only an unverified build is on offer; installing it needs `--allow-unverified`.
-    Unverified(&'a Candidate),
-    /// Nothing on offer (no build, or only blocked ones).
-    None,
+/// A version of an app that Adobe offers: the newest build of a yearly version, or a newer one that is
+/// blocked (`blocked_reason`), which cannot be installed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Offer {
+    /// What `install --version` takes.
+    pub major: u64,
+    pub build: String,
+    pub label: String,
+    pub blocked_reason: Option<String>,
 }
 
-/// The build an install takes: the hold policy updates already follow (C70). The newest VERIFIED
-/// build, never a blocked one, so a new yearly version that Neutron has not verified yet is not what
-/// a new user gets by default. `--allow-unverified` is the user's informed choice of Adobe's newest
-/// build (of the chosen yearly version), tested or not, still never a blocked one. An app with no
-/// verified build at all (the experimental ones) keeps Adobe's newest non-blocked build when no
-/// yearly version was chosen, as before. `all` is newest first.
-pub(crate) fn pick_candidate<'a>(
-    all: &'a [Candidate],
-    list: &crate::verified::List,
-    sap: &str,
-    major: Option<u64>,
-    allow_unverified: bool,
-) -> Pick<'a> {
-    let pool: Vec<&Candidate> = all
-        .iter()
-        .filter(|c| major.is_none_or(|m| crate::version::major(&c.product_version) == m))
-        .filter(|c| list.blocked(&c.sap, &c.base(), &c.product_version).is_none())
-        .collect();
-    let Some(newest) = pool.first().copied() else { return Pick::None };
-    if allow_unverified {
-        return Pick::Build(newest); // the user chose Adobe's newest, tested or not
+/// The build an install takes: Adobe's newest (of `major`, if given) that is not blocked. `all` is
+/// newest first.
+pub(crate) fn pick_candidate<'a>(all: &'a [Candidate], list: &crate::verified::List, major: Option<u64>) -> Option<&'a Candidate> {
+    all.iter().find(|c| major.is_none_or(|m| crate::version::major(&c.product_version) == m) && list.blocks(c).is_none())
+}
+
+/// Per yearly version, newest first: the build an install takes and the newer ones that are blocked.
+pub(crate) fn offers(all: &[Candidate], list: &crate::verified::List) -> Vec<Offer> {
+    let mut out: Vec<Offer> = Vec::new();
+    for c in all {
+        let major = crate::version::major(&c.product_version);
+        if out.iter().any(|o| o.major == major && o.blocked_reason.is_none()) {
+            continue;
+        }
+        out.push(Offer {
+            major,
+            build: c.product_version.clone(),
+            label: crate::version::label(&c.product_version),
+            blocked_reason: list.blocks(c).map(|b| b.why().to_string()),
+        });
     }
-    if let Some(v) = pool.iter().find(|c| list.verified(&c.sap, &c.base(), &c.product_version).is_some()) {
-        return Pick::Build(v);
-    }
-    if major.is_none() && !list.covers(sap) {
-        return Pick::Build(newest);
-    }
-    Pick::Unverified(newest)
+    out
 }
 
 /// Resolve the newest build for `app_id`, or with `major`, the newest build of that major
 /// (`install --version 28` = Photoshop 2027 beside 2026).
-pub fn resolve_build_version(em: &Emitter, ledger: &Ledger, app_id: &str, major: Option<u64>, allow_unverified: bool) -> Result<Build> {
+pub fn resolve_build_version(em: &Emitter, ledger: &Ledger, app_id: &str, major: Option<u64>) -> Result<Build> {
     let app = ledger
         .app(app_id)
         .with_context(|| format!("unknown app id '{app_id}' (see `mudhut ledger`)"))?;
@@ -392,46 +378,26 @@ pub fn resolve_build_version(em: &Emitter, ledger: &Ledger, app_id: &str, major:
 
     let all = candidates_from_doc(&doc, &app.sap, &platform);
     let list = crate::verified::load(false);
-    let pick = match pick_candidate(&all, &list.list, &app.sap, major, allow_unverified) {
-        Pick::Build(c) => {
-            let verified = list.list.verified(&c.sap, &c.base(), &c.product_version).is_some();
-            let newest = all
-                .iter()
-                .find(|n| list.list.blocked(&n.sap, &n.base(), &n.product_version).is_none())
-                .filter(|n| n.product_version != c.product_version)
-                .map(|n| n.product_version.clone());
-            if !verified {
-                em.note(&format!(
-                    "{} {} is not yet tested by Neutron. There may be issues we are currently unaware of.",
-                    app.name.trim_end_matches(" (experimental)"), c.product_version
-                ));
-            } else if let Some(n) = &newest {
-                em.note(&format!(
-                    "installing {}, the newest build Neutron has tested; Adobe's newest is {n} (not yet tested; --allow-unverified installs it)",
-                    c.product_version
-                ));
+    let name = app.name.trim_end_matches(" (experimental)");
+    let offers = offers(&all, &list.list);
+    let skipped = offers.iter().find(|o| o.blocked_reason.is_some() && major.is_none_or(|m| o.major == m));
+    let pick = pick_candidate(&all, &list.list, major).map(|c| Build { offers: offers.clone(), ..c.to_build(app_id) });
+    if let Some((o, why)) = skipped.and_then(|o| Some((o, o.blocked_reason.as_deref()?))) {
+        let known = format!("{name} {} has a known problem on Neutron: {why}", o.label);
+        match &pick {
+            // Only a build newer than the one taken was skipped.
+            Some(b) if crate::version::cmp(&o.build, &b.product_version) == std::cmp::Ordering::Greater => {
+                em.note(&format!("{known} Taking {} instead.", crate::version::label(&b.product_version)));
             }
-            let mut b = c.to_build(app_id);
-            b.verified = Some(verified);
-            b.newest = newest;
-            Some(b)
+            Some(_) => {}
+            None => {
+                return Err(crate::failure::Failure::new("blocked-build", crate::failure::EX_FAIL, known)
+                    .with("prefix_changed", false)
+                    .with("to", o.build.clone())
+                    .into())
+            }
         }
-        Pick::Unverified(newest) => {
-            return Err(crate::failure::Failure::new(
-                "unverified",
-                crate::failure::EX_FAIL,
-                format!(
-                    "{} {} is not yet tested by Neutron. There may be issues we are currently unaware of. To install it anyway, confirm (--allow-unverified).",
-                    app.name.trim_end_matches(" (experimental)"),
-                    crate::version::label(&newest.product_version)
-                ),
-            )
-            .with("prefix_changed", false)
-            .with("to", newest.product_version.clone())
-            .into())
-        }
-        Pick::None => None,
-    };
+    }
     match (pick, major) {
         (Some(b), _) => Ok(b),
         (None, None) => bail!("app {} ({}) not found in the product feed", app.name, app.sap),
@@ -657,11 +623,10 @@ pub fn cmd_download(
     dest: Option<&Path>,
     core_only: bool,
     only: Option<&str>,
-    allow_unverified: bool,
     no_speech_pack: bool,
 ) -> Result<()> {
     let ledger = Ledger::load(em)?;
-    let build = resolve_build_version(em, &ledger, app_id, None, allow_unverified)?;
+    let build = resolve_build_version(em, &ledger, app_id, None)?;
     let (manifest, raw) = fetch_manifest(em, &ledger, &build)?;
     // What an install fetches: Premiere Pro comes with the English speech-to-text pack.
     let with_modules = crate::speechpacks::default_pack(app_id, no_speech_pack, &crate::speechpacks::packs_in(&manifest)).map(|p| p.module).into_iter().collect();
@@ -879,7 +844,7 @@ mod plan_tests {
     fn build() -> Build {
         Build { app_id: "premiere".into(), sap: "PPRO".into(), feed_version: "26.5.2".into(),
                 product_version: "26.5.2.5".into(), platform: "win64".into(), build_guid: "g".into(),
-                verified: None, newest: None }
+                offers: vec![] }
     }
 
     #[test]
@@ -930,7 +895,7 @@ mod plan_tests {
     fn ae_build() -> Build {
         Build { app_id: "aftereffects".into(), sap: "AEFT".into(), feed_version: "26.5".into(),
                 product_version: "26.5.0.89".into(), platform: "win64".into(), build_guid: "g".into(),
-                verified: None, newest: None }
+                offers: vec![] }
     }
 
     #[test]
@@ -1002,7 +967,7 @@ mod plan_tests {
 
 #[cfg(test)]
 mod pick_tests {
-    use super::{pick_candidate, Candidate, Pick};
+    use super::{offers, pick_candidate, Candidate};
 
     fn cand(v: &str, base: &str) -> Candidate {
         Candidate { sap: "PHSP".into(), feed_version: v.into(), product_version: v.into(),
@@ -1014,62 +979,31 @@ mod pick_tests {
         vec![cand("28.0.0.10", "28.0"), cand("27.12.0.5", "27.0"), cand("27.11.0.26", "27.0"), cand("27.8.0.13", "27.0")]
     }
 
-    fn list(json: &str) -> crate::verified::List {
-        serde_json::from_str(json).unwrap()
+    fn list(phsp: &str) -> crate::verified::List {
+        serde_json::from_str(&format!(r#"{{"schema":1,"serial":3,"apps":{{"PHSP":{phsp}}}}}"#)).unwrap()
     }
 
-    const VERIFIED_2026: &str = r#"{"schema":1,"serial":3,"apps":{"PHSP":{"27.0":{
-        "verified":[{"build":"27.11.0.26"},{"build":"27.8.0.13"}],"blocked":[]}}}}"#;
-
     #[test]
-    fn a_fresh_install_takes_the_newest_verified_build_not_adobes_newest() {
+    fn a_fresh_install_takes_adobes_newest_build() {
         let f = feed();
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "PHSP", None, false), Pick::Build(&f[2]));
+        // Entries of the time when only tested builds were the default change nothing.
+        let l = list(r#"{"27.0":{"verified":[{"build":"27.11.0.26"},{"build":"27.8.0.13"}]}}"#);
+        assert_eq!(pick_candidate(&f, &l, None), Some(&f[0]));
+        assert_eq!(pick_candidate(&f, &l, Some(27)), Some(&f[1]), "the newest of a chosen yearly version");
+        assert_eq!(pick_candidate(&f, &l, Some(25)), None);
+        let o: Vec<_> = offers(&f, &l).into_iter().map(|o| (o.major, o.build, o.blocked_reason)).collect();
+        assert_eq!(o, [(28, "28.0.0.10".to_string(), None), (27, "27.12.0.5".to_string(), None)]);
     }
 
     #[test]
-    fn the_user_can_choose_adobes_newest_untested_build() {
+    fn a_blocked_newest_build_is_skipped_and_shown_with_its_reason() {
         let f = feed();
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "PHSP", None, true), Pick::Build(&f[0]), "2027, untested");
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "PHSP", Some(27), true), Pick::Build(&f[1]),
-                   "the newest 2026 build, untested");
-    }
-
-    #[test]
-    fn a_blocked_build_is_never_installed() {
-        let f = feed();
-        let l = list(r#"{"schema":1,"serial":3,"apps":{"PHSP":{"27.0":{
-            "verified":[{"build":"27.11.0.26"},{"build":"27.8.0.13"}],"blocked":[{"build":"27.11.0.26","reason":"crash"}]}}}}"#);
-        assert_eq!(pick_candidate(&f, &l, "PHSP", None, false), Pick::Build(&f[3]));
-        // --allow-unverified still skips a blocked build.
-        let only_blocked = list(r#"{"schema":1,"serial":3,"apps":{"PHSP":{"28.0":{"verified":[],"blocked":[{"build":"28.0.0.10"}]}}}}"#);
-        assert_eq!(pick_candidate(&f[..1], &only_blocked, "PHSP", None, true), Pick::None);
-    }
-
-    #[test]
-    fn an_app_neutron_never_verified_keeps_adobes_newest() {
-        let f: Vec<Candidate> = feed().into_iter().map(|c| Candidate { sap: "IDSN".into(), ..c }).collect();
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "IDSN", None, false), Pick::Build(&f[0]),
-                   "the experimental apps have no verified build: unchanged behavior");
-        // ...but a chosen yearly version of it still asks first, as before.
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "IDSN", Some(28), false), Pick::Unverified(&f[0]));
-    }
-
-    #[test]
-    fn a_chosen_yearly_version_needs_confirmation_when_unverified() {
-        let f = feed();
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "PHSP", Some(28), false), Pick::Unverified(&f[0]));
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "PHSP", Some(28), true), Pick::Build(&f[0]));
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "PHSP", Some(27), false), Pick::Build(&f[2]));
-        assert_eq!(pick_candidate(&f, &list(VERIFIED_2026), "PHSP", Some(25), false), Pick::None);
-    }
-
-    #[test]
-    fn a_covered_app_with_nothing_verified_on_offer_asks_first() {
-        let f = feed();
-        let stale = list(r#"{"schema":1,"serial":3,"apps":{"PHSP":{"27.0":{"verified":[{"build":"27.1.0.1"}],"blocked":[]}}}}"#);
-        assert_eq!(pick_candidate(&f, &stale, "PHSP", None, false), Pick::Unverified(&f[0]));
-        assert_eq!(pick_candidate(&f, &stale, "PHSP", None, true), Pick::Build(&f[0]));
+        let l = list(r#"{"27.0":{"blocked":[{"build":"27.12.0.5","reason":"It crashes."}]},"28.0":{"blocked":[{"build":"28.0.0.10","reason":"It does not start."}]}}"#);
+        assert_eq!(pick_candidate(&f, &l, None), Some(&f[2]));
+        assert_eq!(pick_candidate(&f, &l, Some(27)), Some(&f[2]));
+        assert_eq!(pick_candidate(&f, &l, Some(28)), None, "every build of it is blocked");
+        let o: Vec<_> = offers(&f, &l).into_iter().map(|o| (o.label, o.blocked_reason)).collect();
+        assert_eq!(o, [("28.0".to_string(), Some("It does not start.".to_string())), ("27.12".to_string(), Some("It crashes.".to_string())), ("27.11".to_string(), None)]);
     }
 }
 

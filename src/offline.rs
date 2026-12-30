@@ -326,8 +326,7 @@ pub(crate) fn read_manifest(products: &Path, sap: &str, app_id: &str) -> Result<
         product_version: manifest.product_version.clone(),
         platform,
         build_guid,
-        verified: None,
-        newest: None,
+        offers: vec![],
     };
     Ok((manifest, build))
 }

@@ -8,14 +8,15 @@
 //! Per installed app (see `inventory`), against every build Adobe's feed lists for its SAP code:
 //! - `update`: an in-place update, i.e. a newer build with the SAME base version (Adobe's own
 //!   identity for "the same product": Photoshop 27.8 -> 27.11, Premiere 26.3 -> 26.5.2,
-//!   Lightroom Classic 15.4 -> 15.6). Policy "hold": the RECOMMENDED target is the newest build
-//!   on the verified list; when no newer build is verified, the newest build is offered with
-//!   `verified:false` ("available, not yet verified by Neutron"), and the user may still choose
-//!   it after a confirmation (`update --allow-unverified`).
-//! - `newer_unverified`: the newest build, when it is newer than the recommended one and not
-//!   verified.
+//!   Lightroom Classic 15.4 -> 15.6): the newest one that is not blocked by the signed list
+//!   (`verified`), which is what `mudhut update` takes.
 //! - `new_major`: the newest build of a higher major with a different base (a new yearly
-//!   version, installed beside the old one with `install --version`).
+//!   version, installed beside the old one with `install --version`), blocked ones skipped.
+//! - `blocked`: the builds newer than those two that are blocked, each with its reason.
+//! - `installed.blocked_reason`: the installed build itself is blocked. Nothing is forced; `notes`
+//!   says so with the way back, and `installed.rollback` whether `mudhut rollback` has one.
+//! Legacy, kept so that a Collider up to 0.1.26 takes the newest build without a question:
+//! `update.verified` and `new_major.verified` (always true), `newer_unverified` (always null).
 //! A copy from Windows is never blocked (operator decision, 2026-10-16): with Windows' records it
 //! updates like an HDPIM install, without them it is adopted first (`update.adopt:true`).
 
@@ -177,10 +178,50 @@ pub fn runtime_at_least(have: &str, want: &str) -> bool {
     k(have) >= k(want)
 }
 
-/// Why the build `entry` cannot run on the prefix's runtime, if the verified list says so.
-pub fn needs_runtime(entry: Option<&crate::verified::Entry>, have: Option<&str>) -> Option<String> {
-    let (min, have) = (entry?.min_runtime.as_deref()?, have?);
+/// Why a build cannot run on the prefix's runtime (`have`), if the list says so.
+pub fn needs_runtime(list: &crate::verified::List, sap: &str, base: &str, build: &str, have: Option<&str>) -> Option<String> {
+    let (min, have) = (list.min_runtime(sap, base, build)?, have?);
     (!runtime_at_least(have, min)).then(|| format!("This version needs a newer Neutron. Run `neutron update` first (it needs {min}, this prefix has {have})."))
+}
+
+/// The builds of `cands` a prefix with `iv` (base `base`) can go to.
+struct Targets<'a> {
+    /// Same base: an update.
+    update: Option<&'a Candidate>,
+    /// A newer yearly version.
+    new_major: Option<&'a Candidate>,
+    /// Newer than those, but blocked, newest first.
+    blocked: Vec<&'a Candidate>,
+}
+
+fn targets<'a>(cands: &'a [Candidate], list: &crate::verified::List, iv: Option<&str>, base: Option<&str>) -> Targets<'a> {
+    let (Some(v), Some(b)) = (iv, base) else { return Targets { update: None, new_major: None, blocked: vec![] } };
+    let newer = |a: &str, b: &str| crate::version::cmp(a, b) == std::cmp::Ordering::Greater;
+    let same = |c: &Candidate| crate::version::eq(&c.base(), b);
+    let is_update = |c: &Candidate| same(c) && newer(&c.product_version, v);
+    let is_major = |c: &Candidate| !same(c) && crate::version::major(&c.product_version) > crate::version::major(v);
+    let first = |want: &dyn Fn(&Candidate) -> bool| {
+        cands.iter().filter(|c| want(c) && list.blocks(c).is_none()).max_by(|x, y| crate::version::cmp(&x.product_version, &y.product_version))
+    };
+    let (update, new_major) = (first(&is_update), first(&is_major));
+    let over = |c: &Candidate, t: Option<&Candidate>| t.is_none_or(|t| newer(&c.product_version, &t.product_version));
+    let blocked = cands
+        .iter()
+        .filter(|c| list.blocks(c).is_some() && ((is_update(c) && over(c, update)) || (is_major(c) && over(c, new_major))))
+        .collect();
+    Targets { update, new_major, blocked }
+}
+
+/// What to tell a user whose installed build is blocked: the reason and the way back.
+fn blocked_note(name: &str, version: &str, why: &str, update: Option<&str>, rollback: Option<&str>) -> String {
+    let mut s = format!("{name} {} has a known problem on Neutron: {why}", crate::version::label(version));
+    if let Some(u) = update {
+        s += &format!(" Version {} is available.", crate::version::label(u));
+    }
+    if let Some(cmd) = rollback {
+        s += &format!(" To go back to the version before: {cmd}");
+    }
+    s
 }
 
 /// One prefix of the check result.
@@ -215,21 +256,9 @@ fn check_prefix(
             .unwrap_or_default();
         let (iv, base, adopt_from) = installed_identity(a, &cands);
         let list = &verified.list;
-        let is_verified = |c: &Candidate| list.verified(&a.sap, &c.base(), &c.product_version).is_some();
-        let is_blocked = |c: &Candidate| list.blocked(&a.sap, &c.base(), &c.product_version).is_some();
-        let newer: Vec<&Candidate> = match (&iv, &base) {
-            (Some(v), Some(b)) => cands
-                .iter()
-                .filter(|c| crate::version::eq(&c.base(), b) && crate::version::cmp(&c.product_version, v) == std::cmp::Ordering::Greater && !is_blocked(c))
-                .collect(),
-            _ => vec![],
-        };
-        let rec = newer.iter().find(|c| is_verified(c)).copied().or(newer.first().copied());
-        let newest = newer.first().copied();
-
+        let t = targets(&cands, list, iv.as_deref(), base.as_deref());
         let mut update = Value::Null;
-        if let Some(t) = rec {
-            let entry = list.verified(&a.sap, &t.base(), &t.product_version);
+        if let Some(t) = t.update {
             // Open apps do not block: the update downloads while they run and then waits for them
             // to close (0.3.6; `apps_running` still names them).
             let blocked_reason: Option<String> = if running.is_some() {
@@ -241,13 +270,13 @@ fn check_prefix(
             } else if runtime.is_none() {
                 Some("This prefix's Neutron runtime is not installed. Run `neutron update` first.".into())
             } else {
-                needs_runtime(entry, runtime.as_deref())
+                needs_runtime(list, &a.sap, &t.base(), &t.product_version, runtime.as_deref())
             };
             update = json!({
                 "kind": "in_place",
                 "to": t.product_version,
                 "label": crate::version::label(&t.product_version),
-                "verified": entry.is_some(),
+                "verified": true, // legacy
                 "download_bytes": download_bytes(ledger, deps_doc, a, t, adopt_from.as_ref(), offline),
                 "changed_bytes": changed_download_bytes(ledger, a, t, offline),
                 "can_update": blocked_reason.is_none(),
@@ -255,32 +284,44 @@ fn check_prefix(
                 "adopt": a.managed_by == Managed::AdoptNeeded,
             });
         }
-        let newer_unverified = match (newest, rec) {
-            (Some(n), Some(r)) if n.build_guid != r.build_guid && !is_verified(n) => {
-                json!({"to": n.product_version, "label": crate::version::label(&n.product_version)})
-            }
-            _ => Value::Null,
+        // Yearly versions of the app: Photoshop 28 is 2027 when the 27 here is 2026.
+        let year_of = |c: &Candidate| {
+            let v = iv.as_deref().map(crate::version::major)?;
+            Some(a.year? as u64 + crate::version::major(&c.product_version) - v)
         };
-        let new_major = match (&iv, &base) {
-            (Some(v), Some(_)) if newer_year_installed(&inv.apps, a, v) => Value::Null,
-            (Some(v), Some(b)) => cands
-                .iter()
-                .filter(|c| !crate::version::eq(&c.base(), b) && crate::version::major(&c.product_version) > crate::version::major(v) && !is_blocked(c))
-                .max_by(|x, y| crate::version::cmp(&x.product_version, &y.product_version))
-                .map(|c| {
-                    let year = a.year.map(|y| y as u64 + crate::version::major(&c.product_version) - crate::version::major(v));
-                    json!({
-                        "year": year,
-                        "to": c.product_version,
-                        "label": year.map(|y| y.to_string()).unwrap_or_else(|| crate::version::label(&c.product_version)),
-                        "major": crate::version::major(&c.product_version),
-                        "verified": is_verified(c),
-                    })
+        let newer_year = iv.as_deref().is_some_and(|v| newer_year_installed(&inv.apps, a, v));
+        let new_major = t.new_major.filter(|_| !newer_year).map_or(Value::Null, |c| {
+            let year = year_of(c);
+            json!({
+                "year": year,
+                "to": c.product_version,
+                "label": year.map(|y| y.to_string()).unwrap_or_else(|| crate::version::label(&c.product_version)),
+                "major": crate::version::major(&c.product_version),
+                "verified": true, // legacy
+            })
+        });
+        let blocked: Vec<Value> = t
+            .blocked
+            .iter()
+            .map(|c| (*c, base.as_deref().is_some_and(|b| crate::version::eq(&c.base(), b))))
+            .filter(|(_, same)| *same || !newer_year)
+            .map(|(c, same)| {
+                json!({
+                    "to": c.product_version, "label": crate::version::label(&c.product_version),
+                    "year": if same { None } else { year_of(c) },
+                    "reason": list.blocks(c).map(|b| b.why()),
                 })
-                .unwrap_or(Value::Null),
-            _ => Value::Null,
-        };
+            })
+            .collect();
+        // Only a kept copy that this very build replaced is the way back from it.
+        let here = iv.as_deref().zip(base.as_deref()).and_then(|(v, b)| list.blocked(&a.sap, b, v));
+        let rollback = here.is_some()
+            && crate::snapshot::pick(p, Some(&a.id), None).is_some_and(|(_, m)| m.to.as_deref().zip(iv.as_deref()).is_some_and(|(to, v)| crate::version::eq(to, v)));
         let mut notes = a.notes.clone();
+        if let (Some(b), Some(v)) = (here, &iv) {
+            let cmd = rollback.then(|| format!("mudhut rollback --prefix '{prefix}' --app {}", a.id));
+            notes.push(blocked_note(&a.name, v, b.why(), t.update.map(|c| c.product_version.as_str()), cmd.as_deref()));
+        }
         if iv.is_none() || base.is_none() {
             notes.push("The installed version could not be matched to one Adobe offers, so updates cannot be checked.".into());
         }
@@ -289,10 +330,12 @@ fn check_prefix(
             "installed": {
                 "version": iv, "base": base, "year": a.year, "managed_by": a.managed_by,
                 "label": iv.as_deref().map(crate::version::label), "dir": a.dir,
+                "blocked_reason": here.map(|b| b.why()), "rollback": rollback,
             },
             "update": update,
-            "newer_unverified": newer_unverified,
+            "newer_unverified": null, // legacy
             "new_major": new_major,
+            "blocked": blocked,
             "related": [],
             "notes": notes,
         });
@@ -390,14 +433,19 @@ pub fn cmd_check_updates(em: &Emitter, o: CheckOpts) -> Result<()> {
                     "up to date".to_string()
                 } else {
                     format!(
-                        "{} available{}{}",
+                        "{} available{}",
                         up["label"].as_str().unwrap_or(""),
-                        if up["verified"].as_bool() == Some(true) { " (verified)" } else { " (not yet verified by Neutron)" },
                         up["blocked_reason"].as_str().map(|b| format!(" — {b}")).unwrap_or_default()
                     )
                 };
                 let major = a["new_major"]["label"].as_str().map(|l| format!("; {} {l} is out", a["name"].as_str().unwrap_or(""))).unwrap_or_default();
                 outln!("  {:<16} {:<10} {line}{major}", a["id"].as_str().unwrap_or(""), inst);
+                for b in a["blocked"].as_array().into_iter().flatten() {
+                    outln!("  {:<16} {} is skipped: it has a known problem on Neutron: {}", "", b["label"].as_str().unwrap_or(""), b["reason"].as_str().unwrap_or(""));
+                }
+                for n in a["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+                    outln!("  {:<16} {n}", "");
+                }
             }
         }
     }
@@ -417,7 +465,7 @@ pub fn cmd_check_updates(em: &Emitter, o: CheckOpts) -> Result<()> {
         "from_cache": from_cache,
         "next_check_after": crate::clock::rfc3339(next),
         "verified_list": verified,
-        "policy": "hold",
+        "policy": "newest",
         "prefixes": rows,
     }));
     Ok(())
@@ -468,6 +516,88 @@ mod tests {
         assert!(!newer_year_installed(&[y2025.clone(), other], &y2025, "25.6.6.005"));
     }
 
+    /// `check_prefix` on a prefix with one Photoshop 2026 (`installed`), against a feed with 2026 and
+    /// 2027 builds and the builds list `phsp`.
+    fn photoshop_row(name: &str, installed: &str, phsp: &str, updated_from: Option<&str>) -> Value {
+        let p = std::env::temp_dir().join(format!("mudhut-check-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        let dir = p.join("drive_c/Program Files/Adobe/Adobe Photoshop 2026");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Photoshop.exe"), b"exe").unwrap();
+        let record = [("BaseVersion", "27.0"), ("BuildVersion", installed), ("InstallDir", "C:\\Program Files\\Adobe"),
+                      ("AppLaunch", "[INSTALLDIR]\\Adobe Photoshop 2026\\Photoshop.exe")];
+        crate::hdpimdb::tests::make_db(&p.join(crate::hdpimdb::DB_REL), &[("PHSP", &crate::version::label(installed), &record, &[])]);
+        if let Some(from) = updated_from {
+            let scope = crate::snapshot::scope(&p, "drive_c/Program Files/Adobe/Adobe Photoshop 2026", None, &[]);
+            let (d, mut m) = crate::snapshot::create(&p, "photoshop", "PHSP", Some(from), Some(installed), scope).unwrap();
+            crate::snapshot::commit(&p, &d, &mut m).unwrap();
+        }
+        let ledger = crate::ledger::Ledger::load_quick(&Emitter::new(true), true).unwrap();
+        let platform = ledger.platform_for(ledger.app("photoshop").unwrap()).to_string();
+        let products: String = [("28.0.0.20", "28.0"), ("27.11.2.48", "27.0"), ("27.11.1.21", "27.0"), ("27.11.0.26", "27.0")]
+            .iter()
+            .map(|(b, base)| format!(r#"<product id="PHSP" version="{}"><platforms><platform id="{platform}"><languageSet productVersion="{b}" baseVersion="{base}" buildGuid="test-{b}"/></platform></platforms></product>"#, crate::version::label(b)))
+            .collect();
+        let docs = [(platform, format!("<products>{products}</products>"))].into();
+        let list = serde_json::from_str(&format!(r#"{{"schema":1,"serial":9,"apps":{{"PHSP":{phsp}}}}}"#)).unwrap();
+        let loaded = crate::verified::Loaded { list, source: "bundled".into(), serial: 9, signature: "valid".into(), draft: false, rejected: vec![] };
+        let r = check_prefix(p.to_str().unwrap(), &ledger, &docs, None, &loaded, &[], true);
+        let _ = std::fs::remove_dir_all(&p);
+        assert_eq!(r["apps"].as_array().map(Vec::len), Some(1), "{r}");
+        r["apps"][0].clone()
+    }
+
+    #[test]
+    fn the_newest_build_is_the_update_and_an_older_collider_reads_it_as_tested() {
+        let r = photoshop_row("newest", "27.11.0.26", r#"{"27.0":{"verified":[{"build":"27.11.1.21"}]}}"#, None);
+        assert_eq!((r["update"]["to"].as_str(), r["update"]["label"].as_str()), (Some("27.11.2.48"), Some("27.11.2")));
+        assert_eq!((r["new_major"]["to"].as_str(), r["new_major"]["year"].as_u64(), r["new_major"]["major"].as_u64()), (Some("28.0.0.20"), Some(2027), Some(28)));
+        assert_eq!(r["blocked"], json!([]));
+        assert_eq!((&r["installed"]["blocked_reason"], &r["notes"]), (&Value::Null, &json!([])));
+        // Collider 0.1.26 asks before a build that is not "verified", and offers "newer_unverified" beside it.
+        assert_eq!((&r["update"]["verified"], &r["new_major"]["verified"], &r["newer_unverified"]), (&json!(true), &json!(true), &Value::Null));
+    }
+
+    #[test]
+    fn a_blocked_newest_build_is_not_the_update() {
+        let list = r#"{"27.0":{"blocked":[{"build":"27.11.2.48","reason":"It crashes at start."}]},"28.0":{"blocked":[{"build":"28.0.0.20","reason":"No window."}]}}"#;
+        let r = photoshop_row("blocked", "27.11.0.26", list, None);
+        assert_eq!(r["update"]["to"], "27.11.1.21");
+        assert_eq!(r["new_major"], Value::Null);
+        assert_eq!(r["blocked"], json!([
+            {"to": "28.0.0.20", "label": "28.0", "year": 2027, "reason": "No window."},
+            {"to": "27.11.2.48", "label": "27.11.2", "year": null, "reason": "It crashes at start."},
+        ]));
+        // Nothing else to go to: no update, and still the reason.
+        let r = photoshop_row("blocked-only", "27.11.1.21", list, None);
+        assert_eq!((&r["update"], r["blocked"].as_array().map(Vec::len)), (&Value::Null, Some(2)));
+    }
+
+    #[test]
+    fn a_prefix_on_a_blocked_build_gets_the_reason_and_the_way_back() {
+        let list = r#"{"27.0":{"blocked":[{"build":"27.11.1.21","reason":"It crashes at start."}]}}"#;
+        let r = photoshop_row("on-blocked", "27.11.1.21", list, Some("27.11.0.26"));
+        assert_eq!((&r["installed"]["blocked_reason"], &r["installed"]["rollback"]), (&json!("It crashes at start."), &json!(true)));
+        let notes = r["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1, "once: {notes:?}");
+        let n = notes[0].as_str().unwrap();
+        assert!(n.starts_with("Photoshop 27.11.1 has a known problem on Neutron: It crashes at start. Version 27.11.2 is available. To go back"), "{n}");
+        assert!(n.contains("mudhut rollback --prefix '/") && n.ends_with("--app photoshop"), "{n}");
+        // The kept copy is of another update, or there is none: no way back is named.
+        let r = photoshop_row("on-blocked-no-copy", "27.11.1.21", list, None);
+        assert_eq!(r["installed"]["rollback"], false);
+        assert!(!r["notes"][0].as_str().unwrap().contains("rollback"));
+    }
+
+    #[test]
+    fn a_needed_runtime_is_named_without_a_verified_entry() {
+        let l: crate::verified::List = serde_json::from_str(r#"{"schema":1,"serial":9,"apps":{"PHSP":{"28.0":{"min_runtime":"11.10-240"}}}}"#).unwrap();
+        let why = needs_runtime(&l, "PHSP", "28.0", "28.1.0.12", Some("11.10-238")).expect("too old");
+        assert!(why.contains("neutron update") && why.contains("11.10-240"), "{why}");
+        assert_eq!(needs_runtime(&l, "PHSP", "28.0", "28.1.0.12", Some("11.10-240")), None);
+        assert_eq!(needs_runtime(&l, "PHSP", "27.0", "27.11.0.26", Some("11.10-98")), None);
+    }
+
     #[test]
     fn runtime_order() {
         assert!(runtime_at_least("11.10-130", "11.10-128"));
@@ -492,7 +622,7 @@ mod tests {
           ]}
         }"#).unwrap();
         let build = crate::feed::Build { app_id: "aftereffects".into(), sap: "AEFT".into(), feed_version: "26.5".into(),
-            product_version: "26.5.0.89".into(), platform: "win64".into(), build_guid: "g".into(), verified: None, newest: None };
+            product_version: "26.5.0.89".into(), platform: "win64".into(), build_guid: "g".into(), offers: vec![] };
         let mut ae = adopt_app(None, "26.3");
         (ae.id, ae.sap, ae.managed_by) = ("aftereffects".into(), "AEFT".into(), Managed::Hdpim);
         let names = |ae: &InstalledApp| -> Vec<String> {

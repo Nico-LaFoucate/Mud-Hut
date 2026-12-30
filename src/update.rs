@@ -46,7 +46,6 @@ pub struct UpdateOpts {
     pub apps: Vec<String>,
     pub all: bool,
     pub to: Option<String>,
-    pub allow_unverified: bool,
     pub no_snapshot: bool,
     pub dry_run: bool,
     pub keep_download: bool,
@@ -59,7 +58,6 @@ struct Job {
     app: InstalledApp,
     from: Option<String>,
     target: Candidate,
-    verified: bool,
     /// For a copy without records: the copied build to register first (None: install the
     /// target over the copy directly).
     adopt: Option<Candidate>,
@@ -293,27 +291,35 @@ fn other_year_of_target(apps: &[InstalledApp], a: &InstalledApp, to: Option<&str
     year_of(a) != Some(target) && apps.iter().any(|x| x.id == a.id && year_of(x) == Some(target))
 }
 
+/// What planning an app came to.
+#[derive(Default)]
+struct Planned {
+    /// None: nothing newer to take.
+    job: Option<Job>,
+    /// The newer build that was passed over because it is blocked, as a sentence.
+    skipped: Option<String>,
+}
+
 fn plan_job(
     ledger: &crate::ledger::Ledger,
     verified: &crate::verified::List,
     app: &InstalledApp,
     to: Option<&str>,
-    allow_unverified: bool,
     runtime: Option<&str>,
-) -> Result<Option<Job>> {
+) -> Result<Planned> {
     let platform = ledger.app(&app.id).map(|la| ledger.platform_for(la).to_string()).unwrap_or_else(|| "win64".into());
-    plan_from(candidates(ledger, &platform, &app.sap)?, verified, app, to, allow_unverified, runtime)
+    plan_from(candidates(ledger, &platform, &app.sap)?, verified, app, to, runtime)
 }
 
-/// The update of `app` out of the builds Adobe offers (`cands`).
+/// The update of `app` out of the builds Adobe offers (`cands`): the newest one that is not blocked,
+/// or `to`.
 fn plan_from(
     cands: Vec<Candidate>,
     verified: &crate::verified::List,
     app: &InstalledApp,
     to: Option<&str>,
-    allow_unverified: bool,
     runtime: Option<&str>,
-) -> Result<Option<Job>> {
+) -> Result<Planned> {
     let (iv, base, adopt_from) = crate::updates::installed_identity(app, &cands);
     let Some(base) = base else {
         return Err(Failure::new(
@@ -324,12 +330,13 @@ fn plan_from(
         .with("prefix_changed", false)
         .into());
     };
-    let is_verified = |c: &Candidate| verified.verified(&app.sap, &c.base(), &c.product_version).is_some();
-    let blocked = |c: &Candidate| verified.blocked(&app.sap, &c.base(), &c.product_version);
+    let blocked = |c: &Candidate| verified.blocks(c);
     let newer: Vec<&Candidate> = cands
         .iter()
         .filter(|c| crate::version::eq(&c.base(), &base) && iv.as_deref().map(|v| crate::version::cmp(&c.product_version, v) == std::cmp::Ordering::Greater).unwrap_or(true))
         .collect();
+    let known = |c: &Candidate, why: &str| format!("{} {} has a known problem on Neutron: {why}", app.name, crate::version::label(&c.product_version));
+    let skipped = newer.first().and_then(|c| Some(known(c, blocked(c)?.why()))).filter(|_| to.is_none());
     let target = match to {
         Some(want) => {
             let Some(c) = cands.iter().find(|c| crate::version::eq(&c.product_version, want) || c.feed_version == want) else {
@@ -345,48 +352,32 @@ fn plan_from(
                 .into());
             }
             if !newer.iter().any(|n| n.build_guid == c.build_guid) {
-                return Ok(None); // not newer than what is installed: nothing to do
+                return Ok(Planned::default()); // not newer than what is installed: nothing to do
             }
             c.clone()
         }
-        None => match newer.iter().find(|c| is_verified(c) && blocked(c).is_none()).or(newer.iter().find(|c| blocked(c).is_none())) {
+        None => match newer.iter().find(|c| blocked(c).is_none()) {
             Some(c) => (*c).clone(),
-            None => return Ok(None),
+            None => return Ok(Planned { job: None, skipped }),
         },
     };
     if let Some(b) = blocked(&target) {
         return Err(Failure::new(
             "blocked-build",
             EX_FAIL,
-            format!("{} {} has a known problem on Neutron: {}", app.name, crate::version::label(&target.product_version), b.reason),
+            known(&target, b.why()),
         )
         .with("prefix_changed", false)
         .into());
     }
     // As `check-updates` does.
-    if let Some(why) = crate::updates::needs_runtime(verified.verified(&app.sap, &target.base(), &target.product_version), runtime) {
+    if let Some(why) = crate::updates::needs_runtime(verified, &app.sap, &target.base(), &target.product_version, runtime) {
         return Err(Failure::new("needs-runtime", EX_DEP, format!("{}: {why} Nothing was changed.", app.name)).with("prefix_changed", false).into());
     }
-    let verified_target = is_verified(&target);
-    if !verified_target && !allow_unverified {
-        return Err(Failure::new(
-            "unverified",
-            EX_FAIL,
-            format!(
-                "{} {} is not yet tested by Neutron. There may be issues we are currently unaware of. To update anyway, confirm (--allow-unverified).",
-                app.name,
-                crate::version::label(&target.product_version)
-            ),
-        )
-        .with("prefix_changed", false)
-        .with("to", target.product_version.clone())
-        .into());
-    }
     let adopt_needed = app.managed_by == Managed::AdoptNeeded;
-    Ok(Some(Job {
+    let job = Job {
         app: app.clone(),
         from: iv,
-        verified: verified_target,
         adopt: if adopt_needed { adopt_from.filter(|a| a.build_guid != target.build_guid) } else { None },
         adopt_needed,
         target,
@@ -399,7 +390,8 @@ fn plan_from(
         roots: BTreeMap::new(),
         adopt_roots: BTreeMap::new(),
         in_use: Default::default(),
-    }))
+    };
+    Ok(Planned { job: Some(job), skipped })
 }
 
 /// Resolve the job's plans and sizes (network: manifests).
@@ -701,12 +693,17 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
     let runtime = crate::updates::prefix_runtime(prefix);
     for a in &wanted {
         em.set_app(Some(&a.id));
-        match plan_job(&ledger, &vl.list, a, o.to.as_deref(), o.allow_unverified, runtime.as_deref()) {
-            Ok(Some(mut j)) => match resolve_job(&ledger, &mut j) {
-                Ok(()) => jobs.push(j),
+        match plan_job(&ledger, &vl.list, a, o.to.as_deref(), runtime.as_deref()) {
+            Ok(Planned { job: Some(mut j), skipped }) => match resolve_job(&ledger, &mut j) {
+                Ok(()) => {
+                    if let Some(why) = skipped {
+                        em.note(&format!("{why} Taking {} instead.", crate::version::label(&j.target.product_version)));
+                    }
+                    jobs.push(j)
+                }
                 Err(e) => push(em, &mut outcomes, fail_outcome(&a.id, a.version.clone(), None, &e)),
             },
-            Ok(None) => {
+            Ok(Planned { job: None, skipped }) => {
                 if !o.all || o.to.is_some() {
                     push(em, &mut outcomes, Outcome {
                         app: a.id.clone(),
@@ -714,7 +711,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
                         from: a.version.clone(),
                         to: a.version.clone(),
                         state: "up_to_date".into(),
-                        message: format!("{} is up to date.", a.name),
+                        message: skipped.map_or_else(|| format!("{} is up to date.", a.name), |why| format!("{why} {} stays as it is.", a.name)),
                         exit: 0,
                         extra: Default::default(),
                     });
@@ -735,7 +732,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
         let planned: Vec<Value> = jobs
             .iter()
             .map(|j| {
-                json!({"app": j.app.id, "from": j.from, "to": j.target.product_version, "verified": j.verified,
+                json!({"app": j.app.id, "from": j.from, "to": j.target.product_version, "verified": true, // legacy
                        "managed_by": j.app.managed_by, "adopt": j.adopt.as_ref().map(|a| a.product_version.clone()),
                        "download_bytes": j.download_bytes, "extract_bytes": j.extract_bytes,
                        "packages": j.plan.as_ref().map(|p| p.packages.iter().map(|x| format!("{} {}", x.name, x.version)).collect::<Vec<_>>()),
@@ -865,7 +862,7 @@ pub fn cmd_update(em: &Emitter, o: UpdateOpts) -> Result<()> {
             Ok(exe) => {
                 changed_any = true;
                 let mut extra = serde_json::Map::new();
-                extra.insert("verified".into(), json!(j.verified));
+                extra.insert("verified".into(), json!(true)); // legacy
                 extra.insert("exe".into(), json!(exe.display().to_string()));
                 if let Some((d, m)) = &snap {
                     let mut m = m.clone();
@@ -1263,14 +1260,46 @@ mod tests {
             sap: "LRCC".into(), feed_version: crate::version::label(v), product_version: v.into(), base_version: Some("1.0".into()),
             build_guid: v.into(), platform: "win64".into(),
         };
-        let plan = |runtime| plan_from(vec![cand(new), cand(old)], &list, &app, None, false, runtime);
+        let plan = |runtime| plan_from(vec![cand(new), cand(old)], &list, &app, None, runtime);
         let e = plan(Some("11.10-187")).err().expect("refused");
         let f = crate::failure::find(&e).unwrap();
         assert_eq!((f.code, f.exit), ("needs-runtime", 4));
         assert!(f.message.contains("neutron update") && f.message.contains("11.10-206"), "{}", f.message);
         for enough in ["11.10-206", "11.10-238"] {
-            assert_eq!(plan(Some(enough)).unwrap().unwrap().target.product_version, new);
+            assert_eq!(plan(Some(enough)).unwrap().job.unwrap().target.product_version, new);
         }
+    }
+
+    #[test]
+    fn an_update_takes_the_newest_build_that_is_not_blocked() {
+        let app = InstalledApp { sap: "PHSP".into(), name: "Photoshop".into(), base: Some("27.0".into()), ..installed("photoshop", 2026, "27.11.0.26") };
+        let cand = |v: &str, base: &str| Candidate {
+            sap: "PHSP".into(), feed_version: crate::version::label(v), product_version: v.into(), base_version: Some(base.into()),
+            build_guid: v.into(), platform: "win64".into(),
+        };
+        let cands = || vec![cand("28.0.0.20", "28.0"), cand("27.11.2.48", "27.0"), cand("27.11.1.21", "27.0"), cand("27.11.0.26", "27.0")];
+        let list = |phsp: &str| -> crate::verified::List { serde_json::from_str(&format!(r#"{{"schema":1,"serial":9,"apps":{{"PHSP":{phsp}}}}}"#)).unwrap() };
+        let to = |p: &Planned| p.job.as_ref().map(|j| j.target.product_version.clone());
+
+        // Only 27.11.1 was ever tested: the newest one is taken all the same, without a question.
+        let tested = list(r#"{"27.0":{"verified":[{"build":"27.11.1.21"}]}}"#);
+        let p = plan_from(cands(), &tested, &app, None, None).unwrap();
+        assert_eq!((to(&p).as_deref(), p.skipped), (Some("27.11.2.48"), None));
+        let p = plan_from(cands(), &tested, &app, Some("27.11.1.21"), None).unwrap();
+        assert_eq!(to(&p).as_deref(), Some("27.11.1.21"), "--to picks another one");
+
+        let blocked = list(r#"{"27.0":{"blocked":[{"build":"27.11.2.48","reason":"It crashes at start."}]}}"#);
+        let p = plan_from(cands(), &blocked, &app, None, None).unwrap();
+        assert_eq!((to(&p).as_deref(), p.skipped.as_deref()), (Some("27.11.1.21"), Some("Photoshop 27.11.2 has a known problem on Neutron: It crashes at start.")));
+        for name in ["27.11.2.48", "27.11.2"] {
+            let e = plan_from(cands(), &blocked, &app, Some(name), None).err().expect("refused");
+            let f = crate::failure::find(&e).unwrap();
+            assert_eq!((f.code, f.message.as_str()), ("blocked-build", "Photoshop 27.11.2 has a known problem on Neutron: It crashes at start."));
+        }
+        // The only newer one is blocked: the app stays, and the reason is told.
+        let on = InstalledApp { version: Some("27.11.1.21".into()), ..app.clone() };
+        let p = plan_from(cands(), &blocked, &on, None, None).unwrap();
+        assert!(p.job.is_none() && p.skipped.is_some());
     }
 
     #[test]

@@ -63,7 +63,7 @@ pub fn install(
     let (build, manifest, raw_manifest) = match staged {
         Some(b) => b,
         None => {
-            let build = crate::feed::resolve_build_version(em, &ledger, app_id, opts.major, opts.allow_unverified)?;
+            let build = crate::feed::resolve_build_version(em, &ledger, app_id, opts.major)?;
             let (manifest, raw) = crate::feed::fetch_manifest(em, &ledger, &build)?;
             (build, manifest, raw)
         }
@@ -72,6 +72,14 @@ pub fn install(
                                           &crate::lang::available(&manifest))?;
     em.note(&format!("install language: {why}"));
     let mut plan = crate::feed::plan_with(&build, &manifest, &lang, opts);
+    // As an update does (a prefix that is not there yet gets the runtime in use).
+    let runtime = crate::updates::prefix_runtime(prefix);
+    if let Some(why) = crate::updates::needs_runtime(&crate::verified::load(false).list, &plan.sap, &plan.base_version, &plan.product_version, runtime.as_deref()) {
+        let name = cat.name.trim_end_matches(" (experimental)");
+        return Err(crate::failure::Failure::new("needs-runtime", crate::failure::EX_DEP, format!("{name} {}: {why} Nothing was changed.", crate::version::label(&plan.product_version)))
+            .with("prefix_changed", false)
+            .into());
+    }
     // Installing over a recorded copy of the same version (a newer build of it): keep the modules
     // Adobe's record lists, as an update does. A prefix whose After Effects has Cinema 4D keeps it;
     // only `mudhut remove cinema-4d` takes it out.
@@ -165,9 +173,10 @@ pub fn install(
             let mut result = serde_json::json!({
                 "ok": true, "dry_run": true, "method": "download", "app": cat.id,
                 "product_version": plan.product_version, "base_version": plan.base_version,
-                "verified": build.verified, "newest": build.newest,
-                "label": crate::version::label(&plan.product_version),
-                "newest_label": build.newest.as_deref().map(crate::version::label),
+                "label": crate::version::label(&plan.product_version), "versions": build.offers,
+                // Legacy, for a Collider up to 0.1.26: "tested, and there is no newer one" is what makes
+                // it install this build without a question.
+                "verified": true, "newest": null, "newest_label": null,
                 "packages": plan.packages.len() + extra.packages(), "download_bytes": plan.total_bytes + extra.bytes(),
                 "modules": extra.with_modules(&plan.modules), "skipped_modules": left_out, "dependencies": dep_saps,
                 "prefix": prefix.display().to_string(),
@@ -283,7 +292,7 @@ fn staged_build(
         let (manifest, build) = crate::offline::read_manifest(source, cat.sap, cat.id)?;
         Ok((build, manifest, raw))
     };
-    let (mut build, manifest, raw) = match read() {
+    let (build, manifest, raw) = match read() {
         Ok(x) => x,
         Err(e) => {
             em.note(&format!("not using the {name} in --source: {e:#}"));
@@ -294,17 +303,12 @@ fn staged_build(
     let why = if major.is_some_and(|m| m != crate::version::major(&build.product_version)) {
         Some("another version was asked for (--version)".to_string())
     } else {
-        list.blocked(&build.sap, &base, &build.product_version).map(|b| format!("it has a known problem on Neutron: {}", b.reason))
+        list.blocked(&build.sap, &base, &build.product_version).map(|b| format!("it has a known problem on Neutron: {}", b.why()))
     };
     if let Some(why) = why {
         em.note(&format!("not using the {name} {} in --source: {why}", build.product_version));
         return None;
     }
-    let verified = list.verified(&build.sap, &base, &build.product_version).is_some();
-    if !verified {
-        em.note(&format!("{name} {} is not yet tested by Neutron. There may be issues we are currently unaware of.", build.product_version));
-    }
-    build.verified = Some(verified);
     Some((build, manifest, raw))
 }
 
@@ -841,7 +845,7 @@ fn embedded_tools_dir() -> Result<PathBuf> {
 /// it NO install can run. Adopted only after a clean-room test, like the runtime. Adobe's own
 /// download page links these zips; Neutron never redistributes it.
 ///
-/// Which one: the signed verified-builds list names it (`accc`), so a newer package, once
+/// Which one: the signed builds list names it (`accc`), so a newer package, once
 /// tested, reaches every Mud Hut without a Mud Hut release (his call, 2026-10-25). The pin
 /// compiled in here is used when no list names a usable one. 6.11.0.478.6: clean-room tested
 /// 2026-10-24 (fresh install, a 6.5 prefix repaired to it, an update); 6.5.0.348 before.
@@ -1801,7 +1805,7 @@ mod source_tests {
     fn plan_of(raw: &str) -> DownloadPlan {
         let m: Manifest = serde_json::from_str(raw).unwrap();
         let b = Build { app_id: "photoshop".into(), sap: m.sap_code.clone(), feed_version: m.product_version.clone(),
-                        product_version: m.product_version.clone(), platform: "win64".into(), build_guid: "g".into(), verified: None, newest: None };
+                        product_version: m.product_version.clone(), platform: "win64".into(), build_guid: "g".into(), offers: vec![] };
         crate::feed::plan(&b, &m, "en_US")
     }
 
@@ -1884,7 +1888,7 @@ mod source_tests {
         let m: Manifest = serde_json::from_str(&raw).unwrap();
         let plan = plan_of(&raw);
         let build = Build { app_id: "premiere".into(), sap: "PPRO".into(), feed_version: "27.0".into(), product_version: "27.0.0.88".into(),
-                            platform: "win64".into(), build_guid: "g".into(), verified: None, newest: None };
+                            platform: "win64".into(), build_guid: "g".into(), offers: vec![] };
         let cat = crate::catalog::find("premiere").unwrap();
         let cache = d.join("cache/mudhut");
         put(&products_in(&cache, &plan), "PPRO", "27.0.0.88", 300); // the app is downloaded already

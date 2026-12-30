@@ -147,8 +147,8 @@ enum Cmd {
         /// The exact build to move to (what check-updates showed), e.g. 26.5.2.5.
         #[arg(long)]
         to: Option<String>,
-        /// Allow a build Neutron has not verified yet (after the user confirmed it).
-        #[arg(long)]
+        /// Does nothing (updates always take Adobe's newest build). Older scripts and Colliders pass it.
+        #[arg(long, hide = true)]
         allow_unverified: bool,
         /// Do not keep a rollback copy (saves disk space; a failed update then cannot be undone).
         #[arg(long)]
@@ -251,10 +251,8 @@ enum Cmd {
         /// Only packages whose name contains this substring (selective / testing).
         #[arg(long)]
         only: Option<String>,
-        /// Download Adobe's newest build even if Neutron has not tested it yet: the user's informed
-        /// choice, as with `install --allow-unverified`. Without it the newest TESTED build is
-        /// downloaded; a blocked build never is.
-        #[arg(long)]
+        /// Does nothing, as in `update`.
+        #[arg(long, hide = true)]
         allow_unverified: bool,
         /// Premiere Pro: leave out the English Speech to Text pack (about 0.9 GB).
         #[arg(long)]
@@ -339,10 +337,9 @@ struct InstallArgs {
     #[arg(long, value_name = "LOCALE")]
     lang: Option<String>,
 
-    /// Install Adobe's newest build (of --version, if given) even if Neutron has not tested it yet:
-    /// the user's informed choice. Without it the newest TESTED build is installed; a blocked build
-    /// never is.
-    #[arg(long)]
+    /// Does nothing, as in `update`.
+    #[arg(long, hide = true)]
+    #[allow(dead_code)]
     allow_unverified: bool,
 
     /// With --version: after the new version is installed, remove the previous version of the app
@@ -440,7 +437,6 @@ fn main() -> ExitCode {
                     speech_langs: a.speech_pack.clone(),
                     no_speech_pack: a.no_speech_pack,
                     with_modules: with_modules(&a),
-                    allow_unverified: a.allow_unverified,
                     remove_previous: a.remove_previous.clone(),
                     language: a.lang.clone(),
                     ..Default::default()
@@ -466,9 +462,9 @@ fn main() -> ExitCode {
         }),
         Cmd::Ledger => ledger::cmd_ledger(&em),
         Cmd::Inventory { prefix } => inventory::cmd_inventory(&em, &prefix),
-        Cmd::Update { apps, prefix, all, to, allow_unverified, no_snapshot, dry_run, keep_download, source } => update::cmd_update(
+        Cmd::Update { apps, prefix, all, to, allow_unverified: _, no_snapshot, dry_run, keep_download, source } => update::cmd_update(
             &em,
-            update::UpdateOpts { prefix, apps, all, to, allow_unverified, no_snapshot, dry_run, keep_download, sources: source },
+            update::UpdateOpts { prefix, apps, all, to, no_snapshot, dry_run, keep_download, sources: source },
         ),
         Cmd::Rollback { prefix, app, snapshot } => update::cmd_rollback(&em, &prefix, app.as_deref(), snapshot.as_deref()),
         Cmd::Snapshots { prefix, prune, keep } => update::cmd_snapshots(&em, &prefix, prune, keep),
@@ -486,8 +482,8 @@ fn main() -> ExitCode {
         Cmd::SpeechPacks { action, langs, prefix, app, version, dry_run, keep_download } => {
             speechpacks::cmd(&em, &speechpacks::Opts { action, langs, prefix, app, version, dry_run, keep_download })
         }
-        Cmd::Download { app, lang, dest, core_only, only, allow_unverified, no_speech_pack } => {
-            feed::cmd_download(&em, &app, &lang, dest.as_deref(), core_only, only.as_deref(), allow_unverified, no_speech_pack)
+        Cmd::Download { app, lang, dest, core_only, only, allow_unverified: _, no_speech_pack } => {
+            feed::cmd_download(&em, &app, &lang, dest.as_deref(), core_only, only.as_deref(), no_speech_pack)
         }
     };
 
@@ -576,13 +572,6 @@ fn ensure_prefix_dir(prefix: &std::path::Path, dry_run: bool) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn download_flag(args: &[&str]) -> bool {
-        match Cli::try_parse_from(args).expect("parses").cmd {
-            Cmd::Download { allow_unverified, .. } => allow_unverified,
-            _ => panic!("not the download command"),
-        }
-    }
 
     fn remove_previous(args: &[&str]) -> (Option<String>, Option<String>) {
         match Cli::try_parse_from(args).expect("parses").cmd {
@@ -706,9 +695,13 @@ mod tests {
     }
 
     #[test]
-    fn download_takes_allow_unverified_like_install() {
-        assert!(download_flag(&["mudhut", "download", "photoshop", "--allow-unverified"]));
-        assert!(!download_flag(&["mudhut", "download", "photoshop"]), "the tested build stays the default");
-        assert!(download_flag(&["mudhut", "--json", "download", "illustrator", "--dest", "/x", "--allow-unverified"]));
+    fn allow_unverified_is_still_accepted_and_not_in_the_help() {
+        for cmd in ["install", "update", "download"] {
+            let args = ["mudhut", cmd, "photoshop", "--prefix", "/p", "--allow-unverified"];
+            let args: Vec<&str> = args.into_iter().filter(|a| cmd != "download" || !["--prefix", "/p"].contains(a)).collect();
+            assert!(Cli::try_parse_from(&args).is_ok(), "{cmd}");
+            let help = Cli::try_parse_from(["mudhut", cmd, "--help"]).err().unwrap().to_string();
+            assert!(!help.contains("unverified") && !help.contains("tested"), "{help}");
+        }
     }
 }
